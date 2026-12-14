@@ -1,0 +1,5 @@
+# Cấu hình cargo của thư mục cha (helper Candle) cũng được đọc ở đây; các biến
+# CUDA_COMPUTE_CAP / LLAMA_CPP_TAG của nó không ảnh hưởng gì tới bản này —
+# koharu mới không biên dịch kernel CUDA, mọi thư viện native tải về lúc chạy.
+[env]
+CARGO_WORKSPACE_DIR = { value = "", relative = true }

@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thử koharu mới</title>
+<style>
+  :root {
+    --bg: #f6f6f4; --card: #fff; --fg: #1c1c1a; --muted: #6b6b66; --line: #dcdcd6;
+    --accent: #0f766e; --text-box: #0d9488; --sfx-box: #ea580c; --warn: #b45309;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161614; --card: #1f1f1c; --fg: #ecece6; --muted: #9a9a92; --line: #35352f;
+      --accent: #2dd4bf; --text-box: #2dd4bf; --sfx-box: #fb923c; --warn: #fbbf24;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg);
+         font: 14px/1.5 system-ui, "Segoe UI", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 14px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center;
+         background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+         padding: 12px; margin-bottom: 14px; }
+  label { display: inline-flex; gap: 6px; align-items: center; }
+  select, input[type=text], input[type=number] {
+    background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 8px; font: inherit; }
+  input[type=number] { width: 64px; }
+  button { background: var(--accent); color: var(--bg); border: 0; border-radius: 6px;
+           padding: 7px 16px; font: inherit; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  .cols { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+  .col { background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+         padding: 12px; min-width: 0; }
+  .col h2 { font-size: 15px; margin: 0 0 2px; }
+  .meta { color: var(--muted); font-size: 13px; margin-bottom: 8px; min-height: 20px; }
+  .err { color: var(--warn); }
+  .stage { position: relative; line-height: 0; border: 1px solid var(--line);
+           max-height: 80vh; overflow: auto; }
+  .stage img { width: 100%; height: auto; display: block; }
+  .box { position: absolute; border: 2px solid var(--text-box); pointer-events: none; }
+  .box.sfx { border-color: var(--sfx-box); border-style: dashed; }
+  .box b { position: absolute; left: -2px; top: -2px; background: var(--text-box); color: #fff;
+           font: 600 11px/1.4 system-ui, sans-serif; padding: 0 4px; }
+  .box.sfx b { background: var(--sfx-box); }
+  .tabs { display: flex; gap: 6px; margin: 8px 0; }
+  .tabs button { background: transparent; color: var(--fg); border: 1px solid var(--line);
+                 font-weight: 400; padding: 3px 10px; }
+  .tabs button.on { border-color: var(--accent); color: var(--accent); }
+  ol { margin: 10px 0 0; padding-left: 28px; }
+  li { margin-bottom: 4px; overflow-wrap: anywhere; }
+  li.sfx { color: var(--sfx-box); }
+  code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>Thử koharu mới (libtorch)</h1>
+<p class="sub" id="health">Đang hỏi server…</p>
+
+<div class="bar">
+  <input type="file" id="file" accept="image/*">
+  <label>Bộ đọc
+    <select id="ocr">
+      <option value="hayai">Hayai (Nhật / Trung / Hàn / Anh)</option>
+      <option value="manga-ocr-ar">manga-ocr-ar (Nhật)</option>
+      <option value="baberu">Baberu (Nhật)</option>
+    </select>
+  </label>
+  <label>Thứ tự đọc
+    <select id="direction">
+      <option value="auto">Theo model</option>
+      <option value="rtl">Phải → trái</option>
+      <option value="ltr">Trái → phải</option>
+    </select>
+  </label>
+  <label><input type="checkbox" id="inpaint"> Xoá chữ</label>
+  <label>Nới mặt nạ <input type="number" id="grow" min="0" max="30" value="3"> px</label>
+  <label><input type="checkbox" id="skipSfx"> Bỏ tiếng động</label>
+  <label><input type="checkbox" id="compare" checked> So với helper cũ
+    <input type="text" id="oldUrl" value="http://127.0.0.1:7842" size="22"></label>
+  <button id="run" disabled>Chạy</button>
+  <button id="setDefault" type="button" title="MC-Trans không gửi tên bộ đọc, nên dùng bộ mặc định này">Đặt bộ đọc làm mặc định</button>
+</div>
+
+<div class="cols" id="cols"></div>
+
+<script>
+const $ = (id) => document.getElementById(id)
+let pageUrl = null
+
+async function health() {
+  try {
+    const h = await (await fetch('/health')).json()
+    const gb = (n) => (n / 2 ** 30).toFixed(1)
+    const vram = h.vram ? ` · VRAM trống ${gb(h.vram.free)} / ${gb(h.vram.total)} GB` : ''
+    $('health').textContent =
+      `${h.device} · bộ đọc mặc định: ${h.ocr} · đã nạp: ${h.loaded.join(', ')}${vram}`
+    $('ocr').value = h.ocr
+    $('grow').value = h.grow
+  } catch (e) {
+    $('health').textContent = 'Không hỏi được /health: ' + e
+  }
+}
+
+$('file').onchange = () => {
+  const file = $('file').files[0]
+  $('run').disabled = !file
+  if (pageUrl) URL.revokeObjectURL(pageUrl)
+  pageUrl = file ? URL.createObjectURL(file) : null
+}
+
+$('setDefault').onclick = async () => {
+  await fetch('/config', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ocr: $('ocr').value, grow: Number($('grow').value) || 0 }),
+  })
+  health()
+}
+
+function column(title) {
+  const col = document.createElement('div')
+  col.className = 'col'
+  col.innerHTML = `<h2></h2><div class="meta">Đang chạy…</div>
+    <div class="tabs"></div><div class="stage"><img alt=""></div><ol></ol>`
+  col.querySelector('h2').textContent = title
+  col.querySelector('img').src = pageUrl
+  $('cols').appendChild(col)
+  return col
+}
+
+function show(col, data, wallMs) {
+  const stage = col.querySelector('.stage')
+  const img = stage.querySelector('img')
+  const list = col.querySelector('ol')
+  const boxes = data.boxes || []
+  const draw = () => {
+    stage.querySelectorAll('.box').forEach((el) => el.remove())
+    boxes.forEach((b, i) => {
+      const el = document.createElement('div')
+      el.className = 'box' + (b.kind === 'sfx' ? ' sfx' : '')
+      el.style.cssText = `left:${b.x * 100}%;top:${b.y * img.clientHeight}px;` +
+        `width:${b.width * 100}%;height:${b.height * img.clientHeight}px`
+      el.innerHTML = `<b>${i + 1}</b>`
+      stage.appendChild(el)
+    })
+  }
+  boxes.forEach((b) => {
+    const li = document.createElement('li')
+    if (b.kind === 'sfx') li.className = 'sfx'
+    li.textContent = b.text
+    list.appendChild(li)
+  })
+
+  const t = data.timings
+  const parts = [`${boxes.length} khối`, `${(wallMs / 1000).toFixed(2)} s`]
+  if (t) parts.push(`dò ${t.detectMs} ms · đọc ${t.ocrMs} ms` + (t.inpaintMs ? ` · xoá ${t.inpaintMs} ms` : ''))
+  if (data.engine) parts.push(data.engine)
+  col.querySelector('.meta').textContent = parts.join(' · ')
+
+  const views = [['Trang + khung', pageUrl, true]]
+  if (data.cleanedImage) views.push(['Đã xoá chữ', data.cleanedImage, false])
+  const tabs = col.querySelector('.tabs')
+  views.forEach(([name, src, withBoxes], i) => {
+    const tab = document.createElement('button')
+    tab.type = 'button'
+    tab.textContent = name
+    if (i === 0) tab.className = 'on'
+    tab.onclick = () => {
+      tabs.querySelectorAll('button').forEach((b) => b.classList.remove('on'))
+      tab.classList.add('on')
+      img.src = src
+      stage.querySelectorAll('.box').forEach((el) => (el.style.display = withBoxes ? '' : 'none'))
+    }
+    tabs.appendChild(tab)
+  })
+  if (img.complete) draw()
+  img.addEventListener('load', draw)
+  addEventListener('resize', draw)
+}
+
+async function call(base, title, extra) {
+  const col = column(title)
+  const form = new FormData()
+  form.append('file', $('file').files[0])
+  form.append('direction', $('direction').value)
+  if ($('inpaint').checked) form.append('inpaint', 'true')
+  if ($('skipSfx').checked) form.append('skipSfx', 'true')
+  for (const [k, v] of Object.entries(extra)) form.append(k, v)
+  const started = performance.now()
+  try {
+    const res = await fetch(base + '/ocr-page', { method: 'POST', body: form })
+    const data = await res.json()
+    if (!res.ok) throw new Error(data.error || res.status)
+    show(col, data, performance.now() - started)
+  } catch (e) {
+    const meta = col.querySelector('.meta')
+    meta.className = 'meta err'
+    meta.textContent = 'Lỗi: ' + e.message
+  }
+}
+
+$('run').onclick = async () => {
+  $('run').disabled = true
+  $('cols').innerHTML = ''
+  // Lần lượt, không song song: hai bản dùng chung một GPU, chạy cùng lúc thì
+  // thời gian đo không còn so được.
+  await call('', 'koharu mới', { ocr: $('ocr').value, grow: $('grow').value })
+  if ($('compare').checked) {
+    await call($('oldUrl').value.replace(/\/+$/, ''), 'Helper hiện tại (Candle)', {})
+  }
+  $('run').disabled = false
+  health()
+}
+
+health()
+</script>
+</body>
+</html>

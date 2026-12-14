@@ -1,0 +1,5 @@
+# koharu mới cần rustc >= 1.95. Ghim riêng cho thư mục này; toolchain mặc định
+# (helper Candle đang build bằng nó) không bị đụng tới.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"

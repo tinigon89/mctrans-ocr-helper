@@ -17,3 +17,8 @@ run.log
 *.log
 # curl test artifacts
 /*.json
+
+# koharu-next spike: its own build output and portable tools
+/next-spike/target/
+/next-spike/.tools/
+/next-spike/out/

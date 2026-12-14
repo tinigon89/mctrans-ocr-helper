@@ -1,0 +1,40 @@
+# Thử nghiệm: helper chạy trên koharu mới (libtorch) thay cho bản Candle đang ghim.
+# Crate RIÊNG, không dùng chung gì với helper ở thư mục cha — hai bên build và chạy
+# độc lập, để so trên cùng một trang.
+[package]
+name = "mctrans-ocr-helper-next"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+# Đứng một mình: không thuộc workspace nào.
+[workspace]
+
+[dependencies]
+# koharu 0.122.0 (2026-12-14). Ghim theo commit: upstream ra vài bản mỗi ngày và
+# không publish crate nào.
+koharu-ml = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
+koharu-runtime = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
+
+axum = { version = "0.8", features = ["multipart"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors"] }
+
+image = "0.25"
+imageproc = "0.27"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+nanoid = "0.4"
+base64 = "0.23"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# [patch] của workspace koharu KHÔNG áp dụng khi dùng nó làm git dependency, nên
+# phải chép lại cái koharu-ml cần: imageproc 0.27 kèm bản vá panic của
+# connected_components trên mặt nạ glyph 1×1.
+[patch.crates-io]
+imageproc = { git = "https://github.com/mayocream/imageproc", rev = "8c64b41c0c715449b250d6c4e06516fe8310a7fa" }
+
+[profile.release]
+debug = false
