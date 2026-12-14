@@ -55,6 +55,17 @@ Trường thêm của `/ocr-page` so với helper cũ: `ocr` (`hayai` | `manga-o
 `engine`, `inpainter`, `cleanup` (mỗi tầng xoá bao nhiêu khối) và `kind` (`text` | `sfx`)
 trên từng box. `GET /models` liệt kê các model chọn được, kể cả model dịch.
 
+Box của chữ nằm trong bong bóng (`/ocr-page`, `/detect`) còn có `room` và `balloon`, cùng
+kiểu toạ độ với box: chỗ đặt bản dịch. App Koharu không đặt bản dịch vào khung chữ gốc mà
+vào "room" — phần bong bóng dành cho khối chữ đó (cả bong bóng khi nó đứng một mình, một
+phần khi bong bóng chứa nhiều khối hoặc là hai bong bóng dính nhau) — và dàn chữ theo hình
+dạng của room. MC-Trans chỉ dàn chữ trong hình chữ nhật hoặc elip, nên room được rút về
+hai hình chữ nhật (`src/room.rs`): `room` là hình chữ nhật đứng lớn nhất nằm trọn trong
+nó, lùi vào 6% cạnh ngắn mỗi phía (đuôi bong bóng không kéo lệch nó được); `balloon` là
+khung bao của nó. MC-Trans nới ô chữ ra theo hai hình đó (`balloon-fit.ts`). Chữ tự do và
+tiếng động không có hai trường này. Cỡ chữ chung cho cả trang của Koharu (`placement/size.rs`)
+không được chép sang: mỗi ô tự lấp bong bóng của nó.
+
 ## Xoá chữ
 
 Làm như bước inpaint của app Koharu (`src/cleanup/`, phần lõi chép từ koharu-pipeline):

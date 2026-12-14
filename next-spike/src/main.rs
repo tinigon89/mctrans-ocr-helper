@@ -13,6 +13,7 @@
 //!   GET  /models          -> các model chọn được, như trang Settings của app Koharu
 //!   POST /ocr-page        (file[, inpaint, direction, skipSfx, ocr, inpainter, prompt, flat, grow]) -> { boxes, cleanedImage? }
 //!   POST /detect          (file[, direction, skipSfx])                    -> { boxes, mask }
+//!       box của chữ trong bong bóng có thêm `room` + `balloon`: chỗ đặt bản dịch (`room.rs`)
 //!   POST /ocr             (file, boxes[, ocr])                            -> { boxes }
 //!   POST /inpaint         (file[, inpainter, prompt, grow])               -> { cleanedImage }
 //!   POST /inpaint-region  (file, boxes[, inpainter, prompt, grow])        -> { cleanedImage }
@@ -25,6 +26,7 @@
 //! theo bước dịch của app Koharu — xem `translate.rs`.
 
 mod cleanup;
+mod room;
 mod translate;
 
 use std::{
@@ -514,6 +516,9 @@ struct Found {
     mask: Mask,
     /// Viền bong bóng chứa khối chữ, nếu nó nằm trong một bong bóng.
     balloon: Option<BezPath>,
+    /// Phần bong bóng dành cho khối chữ này (cả bong bóng khi nó đứng một
+    /// mình): chỗ đặt bản dịch — xem `room.rs`.
+    room: Option<BezPath>,
     /// Box của khung truyện chứa nó (hoặc chứa bong bóng của nó).
     panel: Option<[f32; 4]>,
     /// Mặt nạ xoá được với ra ngoài box bao xa [ngang, dọc]: một cỡ chữ dọc
@@ -642,6 +647,10 @@ fn detect(
             let panel = panel
                 .and_then(|at| panels.get(at))
                 .map(|panel| shifted(panel.bbox, down));
+            let room = lettering.room.map(|mut room| {
+                room.apply_affine(Affine::translate((0.0, f64::from(y0))));
+                room
+            });
             let mut mask = lettering.mask;
             mask.y += y0;
             found.push(Found {
@@ -650,6 +659,7 @@ fn detect(
                 sfx,
                 mask,
                 balloon,
+                room,
                 panel,
                 reach,
             });
@@ -1016,6 +1026,34 @@ struct OcrBox {
     /// "text" | "sfx" — chỉ có ở box do model dò ra.
     #[serde(skip_serializing_if = "Option::is_none")]
     kind: Option<&'static str>,
+    /// Chỗ đặt bản dịch khi khối chữ nằm trong bong bóng: hình chữ nhật lớn
+    /// nhất nằm trọn trong phần bong bóng của nó, đã lùi lề (xem `room.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    room: Option<Area>,
+    /// Khung bao của phần bong bóng đó: `room` có nới ra cũng không quá đây.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balloon: Option<Area>,
+}
+
+/// Một hình chữ nhật, phân số [0,1] của trang như `OcrBox`.
+#[derive(Serialize, Clone, Copy)]
+struct Area {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl Area {
+    fn of(rect: kurbo::Rect, iw: f32, ih: f32) -> Self {
+        let rect = rect.intersect(kurbo::Rect::new(0.0, 0.0, f64::from(iw), f64::from(ih)));
+        Self {
+            x: rect.x0 as f32 / iw,
+            y: rect.y0 as f32 / ih,
+            width: rect.width() as f32 / iw,
+            height: rect.height() as f32 / ih,
+        }
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -1073,6 +1111,7 @@ struct InpaintResponse {
 
 fn fraction_box(found: &Found, text: String, iw: f32, ih: f32) -> OcrBox {
     let [x1, y1, x2, y2] = found.bbox;
+    let frame = found.room.as_ref().and_then(room::frame);
     OcrBox {
         id: nanoid::nanoid!(10),
         text,
@@ -1082,6 +1121,8 @@ fn fraction_box(found: &Found, text: String, iw: f32, ih: f32) -> OcrBox {
         height: (y2 - y1) / ih,
         confidence: found.score,
         kind: Some(if found.sfx { "sfx" } else { "text" }),
+        room: frame.map(|frame| Area::of(frame.inner, iw, ih)),
+        balloon: frame.map(|frame| Area::of(frame.bounds, iw, ih)),
     }
 }
 
@@ -1436,6 +1477,8 @@ async fn ocr_handler(
                     height: b.height,
                     confidence: 1.0,
                     kind: None,
+                    room: None,
+                    balloon: None,
                 })
                 .collect(),
             cleaned_image: None,
@@ -1697,6 +1740,7 @@ mod tests {
             sfx: false,
             mask,
             balloon: None,
+            room: None,
             panel: None,
             reach: [0.0; 2],
         }
