@@ -176,9 +176,10 @@ function show(col, data, wallMs) {
     }
     tabs.appendChild(tab)
   })
-  if (img.complete) draw()
-  img.addEventListener('load', draw)
-  addEventListener('resize', draw)
+  // Khung tính theo chiều cao ảnh đang hiển thị, và chiều cao đó đổi mỗi khi cột
+  // đổi bề rộng (cột thứ hai xuất hiện, cửa sổ co lại, ảnh đổi sang bản đã xoá chữ).
+  new ResizeObserver(draw).observe(img)
+  draw()
 }
 
 async function call(base, title, extra) {
@@ -191,7 +192,12 @@ async function call(base, title, extra) {
   for (const [k, v] of Object.entries(extra)) form.append(k, v)
   const started = performance.now()
   try {
-    const res = await fetch(base + '/ocr-page', { method: 'POST', body: form })
+    let res
+    try {
+      res = await fetch(base + '/ocr-page', { method: 'POST', body: form })
+    } catch {
+      throw new Error(`không gọi được ${base || 'server'} (chưa chạy?)`)
+    }
     const data = await res.json()
     if (!res.ok) throw new Error(data.error || res.status)
     show(col, data, performance.now() - started)
