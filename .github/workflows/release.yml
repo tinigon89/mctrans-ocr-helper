@@ -1,10 +1,10 @@
 name: release
 
-# Build native binaries for Windows / Linux / macOS on GitHub's runners and
-# attach them to the release for the pushed tag. No local Mac/Linux box needed.
+# Builds the LEGACY 0.1.x helper (the Candle crate at the repo root) for
+# Windows / Linux / macOS. Manual only since v0.2.0: releases are now the
+# koharu-next helper in next-spike/, packaged locally with next-spike/package.bat.
+# A tag push must not attach 0.1.x binaries to a 0.2.x release.
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:

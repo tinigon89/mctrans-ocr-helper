@@ -1,5 +1,12 @@
 # mctrans-ocr-helper
 
+> **From v0.2.0 the released helper is the crate in [`next-spike/`](next-spike/README.md)**
+> (current koharu on libtorch: new detector and OCR, Koharu-style text removal,
+> local-model translation, colorize). It needs a GPU and is built for Windows.
+> What follows describes the **0.1.x** helper at the repo root (Candle; CPU
+> fallback, Linux, macOS), whose last release is
+> [v0.1.16](https://github.com/tinigon89/mctrans-ocr-helper/releases/tag/v0.1.16).
+
 Local OCR helper for MC-Trans comic translation. A thin HTTP server wrapping
 [koharu-ml](https://github.com/mayocream/koharu)'s Candle models:
 

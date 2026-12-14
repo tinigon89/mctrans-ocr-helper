@@ -1,9 +1,12 @@
-# Thử nghiệm: helper chạy trên koharu mới (libtorch) thay cho bản Candle đang ghim.
-# Crate RIÊNG, không dùng chung gì với helper ở thư mục cha — hai bên build và chạy
-# độc lập, để so trên cùng một trang.
+# MC-Trans OCR helper trên koharu mới (libtorch): bản phát hành từ 0.2.0.
+# Crate RIÊNG, không dùng chung gì với helper Candle 0.1.x ở thư mục cha — hai bên
+# build và chạy độc lập.
+#
+# Tên gói là tên file exe, và helper 0.1.x tìm đúng `mctrans-ocr-helper.exe` trong
+# file zip khi tự cập nhật (xem src/update.rs): đừng đổi.
 [package]
-name = "mctrans-ocr-helper-next"
-version = "0.0.1"
+name = "mctrans-ocr-helper"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -19,6 +22,17 @@ koharu-runtime = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658f
 koharu-llm = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
 # Schema của câu trả lời đi qua koharu-llm: phải cùng phiên bản với nó.
 schemars = "1.2.3"
+
+# Tô màu (manga-colorization-v2) bằng ONNX Runtime bản DirectML, nạp lúc chạy.
+# Cùng phiên bản với helper 0.1.x: onnxruntime.dll tải về là bản 1.22.x.
+# Không dùng feature mặc định: `download-binaries` tải ONNX Runtime lúc build (không
+# cần, nó được nạp lúc chạy) và `copy-dylibs` chép DLL vào thư mục target — build
+# script của nó đoán sai thư mục với cargo mới và dừng build.
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "directml", "load-dynamic"] }
+# Tải một lần các file của phần tô màu (blocking, rustls).
+ureq = { version = "2", features = ["tls"] }
+# Tự cập nhật từ GitHub Releases: tải file zip, thay file exe đang chạy.
+self_update = { version = "0.41", default-features = false, features = ["rustls", "archive-zip", "compression-zip-deflate"] }
 
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }

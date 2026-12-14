@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Thử koharu mới</title>
+<title>MC-Trans OCR helper</title>
 <style>
   :root {
     --bg: #f6f6f4; --card: #fff; --fg: #1c1c1a; --muted: #6b6b66; --line: #dcdcd6;
@@ -59,8 +59,13 @@
 </style>
 </head>
 <body>
-<h1>Thử koharu mới (libtorch)</h1>
+<h1>MC-Trans OCR helper <span id="version" style="font-weight:normal;opacity:.6"></span></h1>
 <p class="sub" id="health">Đang hỏi server…</p>
+<div class="bar">
+  <span id="updateMsg" style="flex:1">Trang cài đặt và chạy thử. MC-Trans dùng các lựa chọn mặc định đặt ở đây.</span>
+  <button id="update" type="button" hidden>Cập nhật</button>
+  <button id="restart" type="button" title="Chờ request đang chạy xong rồi chạy lại helper">Khởi động lại</button>
+</div>
 
 <div class="bar">
   <input type="file" id="file" accept="image/*">
@@ -81,8 +86,9 @@
     <input type="checkbox" id="flat" checked> Tô phẳng giấy trơn</label>
   <label>Nới mặt nạ <input type="number" id="grow" min="0" max="30" value="3"> px</label>
   <label><input type="checkbox" id="skipSfx"> Bỏ tiếng động</label>
-  <label><input type="checkbox" id="compare"> So với helper cũ
-    <input type="text" id="oldUrl" value="http://127.0.0.1:7842" size="22"></label>
+  <label title="Một helper khác đang chạy ở cổng khác (đặt MCTRANS_HELPER_BIND khi chạy nó), ví dụ bản 0.1.x">
+    <input type="checkbox" id="compare"> So với helper ở
+    <input type="text" id="oldUrl" value="http://127.0.0.1:7843" size="22"></label>
   <button id="run" disabled>Chạy</button>
   <button id="setDefault" type="button" title="MC-Trans không gửi tên model, nên dùng các lựa chọn mặc định này">Đặt các lựa chọn làm mặc định</button>
 </div>
@@ -106,7 +112,7 @@
       <option value="high">Cao</option>
     </select>
   </label>
-  <button id="translate" disabled title="Dịch các khối chữ vừa đọc ở cột “koharu mới”">Dịch</button>
+  <button id="translate" disabled title="Dịch các khối chữ vừa đọc ở cột “Helper này”">Dịch</button>
   <span class="meta" id="translateMeta" style="margin:0"></span>
   <label style="flex-basis:100%">Chỉ dẫn thêm cho model dịch
     <textarea id="instructions" rows="2" style="width:100%;font:inherit"
@@ -120,7 +126,7 @@
 const $ = (id) => document.getElementById(id)
 let pageUrl = null
 let catalogue = null
-// Kết quả của cột “koharu mới” — thứ nút Dịch gửi đi.
+// Kết quả của cột “Helper này” — thứ nút Dịch gửi đi.
 let latest = null
 
 // Các model chọn được: cùng danh sách với trang Settings của app Koharu.
@@ -154,6 +160,7 @@ function promptRow() {
 async function health() {
   try {
     const h = await (await fetch('/health')).json()
+    $('version').textContent = 'v' + h.version
     const gb = (n) => (n / 2 ** 30).toFixed(1)
     const vram = h.vram ? ` · VRAM trống ${gb(h.vram.free)} / ${gb(h.vram.total)} GB` : ''
     $('health').textContent =
@@ -353,9 +360,9 @@ $('run').onclick = async () => {
     flat: String($('flat').checked),
   }
   if (generative()) extra.prompt = $('prompt').value
-  await call('', 'koharu mới', extra)
+  await call('', 'Helper này', extra)
   if ($('compare').checked) {
-    await call($('oldUrl').value.replace(/\/+$/, ''), 'Helper hiện tại (Candle)', {})
+    await call($('oldUrl').value.replace(/\/+$/, ''), 'Helper ở ' + $('oldUrl').value, {})
   }
   $('run').disabled = false
   health()
@@ -385,7 +392,67 @@ async function start() {
   health()
 }
 
+// Chờ helper trả lời lại sau khi nó tự chạy lại, rồi tải lại trang.
+async function waitBack(say) {
+  const started = Date.now()
+  let wentDown = false
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 1000))
+    let up = false
+    try { up = (await fetch('/health', { signal: AbortSignal.timeout(2500) })).ok } catch {}
+    if (!up) wentDown = true
+    if (up && (wentDown || Date.now() - started > 8000)) { location.reload(); return }
+    if (Date.now() - started > 300000) {
+      $('updateMsg').textContent = 'Sau 5 phút helper vẫn chưa chạy lại. Xem cửa sổ của nó có báo lỗi không.'
+      $('restart').disabled = false
+      return
+    }
+    $('updateMsg').textContent = `${say} ${Math.round((Date.now() - started) / 1000)}s`
+  }
+}
+
+$('restart').onclick = async () => {
+  $('restart').disabled = $('update').disabled = true
+  $('updateMsg').textContent = 'Đang khởi động lại… (chờ request đang chạy xong, rồi nạp lại model)'
+  try {
+    const res = await fetch('/restart', { method: 'POST' })
+    if (!res.ok) throw new Error('HTTP ' + res.status)
+  } catch (e) {
+    $('updateMsg').textContent = `Không khởi động lại được: ${e}. Đóng cửa sổ helper rồi chạy lại.`
+    $('restart').disabled = $('update').disabled = false
+    return
+  }
+  waitBack('Đang khởi động lại…')
+}
+
+$('update').onclick = async () => {
+  $('restart').disabled = $('update').disabled = true
+  $('updateMsg').textContent = 'Đang tải bản mới…'
+  try {
+    const res = await fetch('/update', { method: 'POST' })
+    const body = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(body.error || 'HTTP ' + res.status)
+    $('update').hidden = true
+    waitBack(`Đã cài v${body.version}, đang khởi động lại…`)
+  } catch (e) {
+    $('updateMsg').textContent = 'Cập nhật không thành công: ' + e
+    $('restart').disabled = $('update').disabled = false
+  }
+}
+
+// Hỏi GitHub một lần lúc mở trang; không có mạng thì thôi.
+async function checkUpdate() {
+  try {
+    const u = await (await fetch('/update-check')).json()
+    if (u && u.available) {
+      $('updateMsg').textContent = `Có bản mới: v${u.current} → v${u.latest}`
+      $('update').hidden = false
+    }
+  } catch {}
+}
+
 start()
+checkUpdate()
 </script>
 </body>
 </html>

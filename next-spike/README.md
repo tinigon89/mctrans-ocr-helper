@@ -1,51 +1,80 @@
-# Bản thử: helper trên koharu mới (libtorch)
+# MC-Trans OCR helper
 
-Crate riêng, chạy song song với helper đang phát hành để so trên cùng một trang.
-Không thay thế gì: helper ở thư mục cha vẫn build và chạy như cũ.
+Chạy trên máy của người dùng, cho MC-Trans gọi qua `http://127.0.0.1:7842`: dò chữ, đọc
+chữ, xoá chữ, tô màu và dịch truyện tranh bằng GPU. Từ **0.2.0** helper dùng koharu mới
+(libtorch) và được build từ thư mục này; helper Candle 0.1.x vẫn nằm ở thư mục cha.
 
-| | Helper hiện tại | Bản thử này |
+| | Helper 0.1.x | Bản này (từ 0.2.0) |
 |---|---|---|
 | koharu | fork tại `a8d3bdc` (29/06/2026), Candle | 0.122.0 (`54e3965`, 14/12/2026), libtorch |
-| Cổng | 7842 | 7843 |
-| Dò chữ | PP-DocLayout / Comic Text / Comic Text & Bubble / Anime Text | Koharu Layout HighRes (một model: chữ, tiếng động, mặt nạ nét chữ) |
+| Dò chữ | PP-DocLayout / Comic Text / Comic Text & Bubble / Anime Text | Koharu Layout HighRes (một model: chữ, tiếng động, mặt nạ nét chữ, bong bóng) |
 | Đọc chữ | PaddleOCR-VL / manga-ocr / mit48px | Hayai (ja/zh/ko/en) / manga-ocr-ar (ja) / Baberu (ja) |
 | Xoá chữ | LaMa / AOT, cả trang một lần | như app Koharu (xem dưới): LaMa / FLUX.3 Klein / Qwen-Image 2.1 Turbo / Qwen-Image 2.1 Uncensored / Ideogram 4.6 dev |
 | Dịch | không có | model ngôn ngữ chạy tại máy (`/translate`, xem dưới): Index-Translate, HY-MT3, PLaMo, Gemma 4, Qwen… |
-| Không có GPU | chạy được trên CPU | không khởi động |
+| Tô màu | manga-colorization-v2 (ONNX Runtime + DirectML) | như 0.1.x |
+| Không có GPU | chạy được trên CPU | **không khởi động** |
+| Hệ điều hành | Windows, Linux, macOS | mới build và chạy thử trên Windows |
+
+Máy không có GPU phù hợp, Linux và macOS: dùng tiếp
+[v0.1.16](https://github.com/tinigon89/mctrans-ocr-helper/releases/tag/v0.1.16).
 
 ## Chạy
+
+Tải `mctrans-ocr-helper-windows-cuda.zip` ở trang Releases, giải nén vào một thư mục
+còn trống nhiều chỗ, chạy `run.bat`. Trang cài đặt và chạy thử: <http://127.0.0.1:7842>.
+
+- **Lần đầu** helper tải thư viện native vào thư mục `store` **nằm cạnh file exe**: CUDA
+  13.3, libtorch, llama.cpp, stable-diffusion.cpp — khoảng 3,7 GB. Nó tải cả bốn dù có
+  thứ chưa dùng tới — đó là cách `koharu_runtime::device()` làm việc.
+- Mỗi model tải trọng số ở lần dùng đầu tiên, cũng vào `store`. Phần tô màu tải vào thư
+  mục `colorize` cạnh file exe (khoảng 160 MB; nếu máy còn dữ liệu của helper 0.1.x thì
+  chép từ đó sang).
+- Các lựa chọn mặc định nằm trong `config.json` cạnh file exe.
+
+Yêu cầu GPU: NVIDIA từ Turing (RTX 20xx) với driver R610 trở lên, hoặc AMD / Vulkan.
+Không có GPU thì bản này không chạy.
+
+**Cập nhật từ 0.1.x**: nút Update trên trang cài đặt của helper cũ thay file exe bằng bản
+này rồi chạy lại. Cài đặt cũ (`config.toml`) không được đọc. Thư mục dữ liệu của bản cũ
+(mặc định `%LOCALAPPDATA%\mctrans-ocr-helper`) không còn được dùng và xoá được sau lần
+tô màu đầu tiên.
+
+## Build từ mã nguồn
 
 ```bat
 run.bat
 ```
 
-Lần đầu:
+`cargo build --release` biên dịch koharu mới. Cần `libclang` (LLVM cài ở
+`C:\Program Files\LLVM`) và NASM. `run.bat` tự thêm NASM trong `.tools\` vào PATH; nếu
+thư mục đó chưa có, tải `nasm-2.16.03-win64.zip` từ nasm.us và giải nén vào `.tools\`.
+Khi chạy từ mã nguồn, `store` nằm ở `target\release\store`: `cargo clean` xoá luôn nó,
+lần chạy sau phải tải lại từ đầu.
 
-1. `cargo build --release` biên dịch koharu mới. Cần `libclang` (LLVM cài ở
-   `C:\Program Files\LLVM`) và NASM. `run.bat` tự thêm NASM trong `.tools\` vào PATH;
-   nếu thư mục đó chưa có, tải `nasm-2.16.03-win64.zip` từ nasm.us và giải nén vào
-   `.tools\`.
-2. Lúc khởi động, koharu tải thư viện native vào thư mục `store` **nằm cạnh file exe**
-   (`target\release\store`): CUDA 13.3, libtorch, llama.cpp, stable-diffusion.cpp —
-   khoảng 3,7 GB. Nó tải cả bốn dù bản thử chỉ dùng hai cái đầu — đó là cách
-   `koharu_runtime::device()` làm việc.
-3. Mỗi model tải trọng số ở lần dùng đầu tiên, cũng vào `store`.
+Đặt `MCTRANS_HELPER_BIND=127.0.0.1:7843` để chạy một bản thứ hai cạnh bản đang dùng.
 
-`cargo clean` xoá luôn `store`, lần chạy sau phải tải lại từ đầu.
+## Phát hành
 
-Yêu cầu GPU: NVIDIA từ Turing (RTX 20xx) với driver R610 trở lên, hoặc AMD / Vulkan.
-Không có GPU thì bản này không chạy.
+`package.bat` build rồi tạo `dist\mctrans-ocr-helper-windows-cuda.zip` (file exe,
+`run.bat`, file này). Đưa file zip lên một release có tag `vX.Y.Z` trùng `version` trong
+`Cargo.toml`.
+
+**Tên file zip và tên file exe là giao kèo với các bản đã phát hành.** Nút cập nhật của
+helper (0.1.x và bản này, `src/update.rs`) tìm asset có chữ `windows-cuda` trong tên và
+lấy `mctrans-ocr-helper.exe` ở gốc file zip. MC-Trans so `version` của `/health` với tag
+của release mới nhất để hiện lời nhắc cập nhật.
+
+Workflow `release.yml` ở thư mục cha build helper 0.1.x và chỉ còn chạy bằng tay.
 
 ## Test
 
-- **Trang test**: mở <http://127.0.0.1:7843>. Chọn ảnh, bấm Chạy. Ô "So với helper cũ"
-  gọi luôn helper ở cổng 7842 (phải đang chạy) và đặt hai kết quả cạnh nhau: khung,
-  chữ đọc được, thời gian, ảnh đã xoá chữ.
-- **Trong MC-Trans**: đổi "helper URL" của truyện tranh sang `http://127.0.0.1:7843`.
-  Bản thử trả cùng định dạng (`/ocr-page`, `/detect`, `/ocr`, `/inpaint`,
-  `/inpaint-region`). MC-Trans không gửi tên model, nên chọn trên trang test rồi bấm
-  "Đặt các lựa chọn làm mặc định": lựa chọn được ghi vào `config.json` cạnh file exe và
-  giữ qua các lần chạy. `/colorize` không có ở bản này.
+- **Trang cài đặt**: mở <http://127.0.0.1:7842>. Chọn ảnh, bấm Chạy. Ô "So với helper ở"
+  gọi thêm một helper ở cổng khác (ví dụ bản 0.1.x chạy với `MCTRANS_HELPER_BIND`) và đặt
+  hai kết quả cạnh nhau: khung, chữ đọc được, thời gian, ảnh đã xoá chữ. Trang này cũng
+  có nút Khởi động lại và, khi GitHub có bản mới hơn, nút Cập nhật.
+- **Trong MC-Trans**: bật trình OCR cục bộ trong cài đặt truyện tranh. MC-Trans không gửi
+  tên model, nên chọn trên trang cài đặt rồi bấm "Đặt các lựa chọn làm mặc định": lựa
+  chọn được ghi vào `config.json` cạnh file exe và giữ qua các lần chạy.
 
 Trường thêm của `/ocr-page` so với helper cũ: `ocr` (`hayai` | `manga-ocr-ar` |
 `baberu`), `inpainter` (`lama` | `flux3-klein` | `qwen-image` | `qwen-image-uncensored` |
@@ -54,6 +83,11 @@ Trường thêm của `/ocr-page` so với helper cũ: `ocr` (`hayai` | `manga-o
 `/inpaint-region` nhận `inpainter`, `prompt`, `flat`, `grow`. Kết quả có thêm `timings`,
 `engine`, `inpainter`, `cleanup` (mỗi tầng xoá bao nhiêu khối) và `kind` (`text` | `sfx`)
 trên từng box. `GET /models` liệt kê các model chọn được, kể cả model dịch.
+
+`POST /colorize` (`file`[, `size`, `denoise`]) → `{ colorizedImage }`, như helper 0.1.x:
+`size` là cạnh ngắn của ảnh đưa vào model (384–1536, mặc định 768), `denoise=true` chạy
+FFDNet trước. Model bị bỏ khỏi VRAM sau 90 giây không dùng. `GET /update-check`,
+`POST /update`, `POST /restart` là của trang cài đặt.
 
 Box của chữ nằm trong bong bóng (`/ocr-page`, `/detect`) còn có `room` và `balloon`, cùng
 kiểu toạ độ với box: chỗ đặt bản dịch. App Koharu không đặt bản dịch vào khung chữ gốc mà
@@ -154,7 +188,7 @@ thật một model này; các model khác trong danh sách chưa được thử.
 - Bong bóng / chú thích bị sót, nhất là manhwa và manhua (model dò mới được luyện
   chủ yếu trên manga Nhật).
 - Chữ Trung và chữ Hàn: chỉ Hayai đọc được; PaddleOCR-VL của helper cũ là mốc so.
-- Dải webtoon dài: bản thử cắt thành các mảnh cao khoảng 1,4 × chiều rộng.
+- Dải webtoon dài: helper cắt thành các mảnh cao khoảng 1,4 × chiều rộng.
 - Thứ tự đọc: "Theo model" là thứ tự manga Nhật (phải sang trái).
 - VRAM và thời gian mỗi trang (dòng trạng thái trên cùng của trang test).
 

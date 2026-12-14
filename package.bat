@@ -1,7 +1,8 @@
 @echo off
 setlocal
 REM ---------------------------------------------------------------------------
-REM Package a release of the MC-Trans OCR helper.
+REM Package the LEGACY 0.1.x helper. Releases from v0.2.0 are built by
+REM next-spike\package.bat; do not upload this zip to a 0.2.x release.
 REM Output: dist\mctrans-ocr-helper-windows-cuda.zip  (~80 MB, self-contained).
 REM No CUDA DLLs are bundled — the runtime is downloaded per-hardware on first
 REM launch (CUDA 13.1 / Vulkan), exactly like koharu.

@@ -1,13 +1,11 @@
-//! Bản THỬ NGHIỆM của MC-Trans OCR helper trên koharu mới (libtorch).
+//! MC-Trans OCR helper trên koharu mới (libtorch) — bản phát hành từ 0.2.0, thay
+//! cho helper Candle 0.1.x ở thư mục cha.
 //!
-//! Mục đích duy nhất: so với helper đang phát hành (Candle, cổng 7842) trên cùng
-//! một trang — chất lượng dò / đọc chữ / xoá chữ, tốc độ, VRAM, dung lượng tải.
-//! Không có tự cập nhật, tô màu. Các model đã chọn được lưu vào `config.json`
-//! cạnh file exe, để lần chạy sau (và MC-Trans, vốn không gửi tên model) dùng lại.
+//! Các model đã chọn được lưu vào `config.json` cạnh file exe, để lần chạy sau (và
+//! MC-Trans, vốn không gửi tên model) dùng lại.
 //!
-//! Cùng định dạng trả về với helper cũ, nên MC-Trans dùng được ngay khi trỏ
-//! "helper URL" sang cổng này:
-//!   GET  /                -> trang test (so hai bản cạnh nhau)
+//! Cùng định dạng trả về với helper 0.1.x:
+//!   GET  /                -> trang cài đặt + thử (chọn model, chạy thử một trang)
 //!   GET  /health          -> { ok, name, version, device, … }
 //!   GET  /config, POST /config -> { ocr, inpainter, prompt, flat, grow } (lưu vào config.json)
 //!   GET  /models          -> các model chọn được, như trang Settings của app Koharu
@@ -17,6 +15,9 @@
 //!   POST /ocr             (file, boxes[, ocr])                            -> { boxes }
 //!   POST /inpaint         (file[, inpainter, prompt, grow])               -> { cleanedImage }
 //!   POST /inpaint-region  (file, boxes[, inpainter, prompt, grow])        -> { cleanedImage }
+//!   POST /colorize        (file[, size, denoise])                         -> { colorizedImage }
+//!   POST /translate       (texts[, target, history, …])                   -> { translations }
+//!   GET  /update-check, POST /update, POST /restart — xem `update.rs`
 //!
 //! Model: Koharu Layout HighRes (dò chữ + tiếng động + mặt nạ glyph + bong bóng
 //! + khung, một model); OCR chọn trong Hayai (ja/zh/ko/en) / manga-ocr-ar (ja) /
@@ -26,8 +27,10 @@
 //! theo bước dịch của app Koharu — xem `translate.rs`.
 
 mod cleanup;
+mod colorize;
 mod room;
 mod translate;
+mod update;
 
 use std::{
     io::Cursor,
@@ -63,8 +66,22 @@ use kurbo::{Affine, BezPath};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
 
-/// Cổng khác helper cũ (7842) để hai bản chạy song song.
-const BIND: &str = "127.0.0.1:7843";
+/// Cổng MC-Trans gọi mặc định. `MCTRANS_HELPER_BIND` đổi cổng, để chạy một bản
+/// thứ hai cạnh bản đang dùng.
+const BIND: &str = "127.0.0.1:7842";
+
+// File của phần tô màu, tải ở lần gọi /colorize đầu tiên. `ort` chạy kiểu
+// `load-dynamic`, nên ONNX Runtime bản DirectML (onnxruntime.dll 1.22.x) và
+// DirectML.dll cũng là dữ liệu tải về: DirectML chạy trên mọi GPU DX12, không
+// phải khớp phiên bản CUDA / cuDNN.
+const COLORIZE_BASE: &str = "https://huggingface.co/Tinigon/manga-colorizer-onnx/resolve/main";
+const COLORIZER_FILE: &str = "colorizer.onnx";
+const DENOISER_FILE: &str = "denoiser.onnx"; // FFDNet, bước lọc nhiễu tuỳ chọn
+const ORT_DLL_FILE: &str = "onnxruntime.dll";
+const DIRECTML_DLL_FILE: &str = "DirectML.dll";
+/// Hai phiên tô màu bị bỏ sau ngần này giây không dùng: vùng nhớ của ONNX Runtime
+/// DirectML giữ VRAM ở mức cao nhất từng dùng cho tới khi phiên bị huỷ.
+const COLORIZE_IDLE_SECS: u64 = 90;
 
 const TEST_HTML: &str = include_str!("test.html");
 
@@ -251,6 +268,9 @@ struct Models {
     baberu: Option<BaberuOcr>,
     inpainter: Option<Inpainter>,
     translator: Option<translate::Translator>,
+    /// Tô màu (ONNX Runtime + DirectML), nạp ở lần gọi /colorize đầu tiên.
+    colorizer: Option<ort::session::Session>,
+    denoiser: Option<ort::session::Session>,
 }
 
 /// Lời nhắc mặc định cho model sinh ảnh — của app Koharu.
@@ -389,6 +409,8 @@ struct AppState {
     models: Arc<Mutex<Models>>,
     settings: Arc<Mutex<Settings>>,
     runtime: tokio::runtime::Handle,
+    /// Lần gọi /colorize gần nhất — để bỏ hai phiên tô màu khi không dùng nữa.
+    colorize_last: Arc<Mutex<Instant>>,
 }
 
 impl AppState {
@@ -419,6 +441,17 @@ where
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let result = run().await;
+    // Sau khi cập nhật / khởi động lại, file exe chạy thẳng trong một cửa sổ console
+    // mới (không qua run.bat): không dừng lại thì lỗi lúc khởi động biến mất cùng cửa sổ.
+    if let (Err(error), true) = (&result, update::relaunched()) {
+        eprintln!("\nLỗi: {error:#}\n\nNhấn Enter để đóng…");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     // Không dùng `.init()`: nó gắn thêm cầu nối từ crate `log`, mà trong cây
     // phụ thuộc của koharu `tracing` cũng phát mỗi sự kiện ra `log` — mỗi dòng
     // sẽ in hai lần.
@@ -432,11 +465,27 @@ async fn main() -> anyhow::Result<()> {
     )
     .context("không đặt được bộ ghi log")?;
 
+    // File exe cũ mà lần cập nhật trước để lại.
+    update::cleanup_update_temp();
+
     // Giữ cổng trước khi tải / nạp bất cứ thứ gì: nếu cổng bận thì báo ngay.
     let bind = std::env::var("MCTRANS_HELPER_BIND").unwrap_or_else(|_| BIND.to_string());
-    let listener = tokio::net::TcpListener::bind(&bind)
-        .await
-        .with_context(|| format!("không mở được {bind} (đã có bản khác đang chạy?)"))?;
+    // Sau khi cập nhật / khởi động lại, tiến trình cũ có thể còn giữ cổng một lúc.
+    let mut attempts = if update::relaunched() { 40 } else { 1 };
+    let listener = loop {
+        match tokio::net::TcpListener::bind(&bind).await {
+            Ok(listener) => break listener,
+            Err(_) if attempts > 1 => {
+                attempts -= 1;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("không mở được {bind} (đã có bản khác đang chạy?)")
+                });
+            }
+        }
+    };
 
     // Lần chạy đầu: tải CUDA 13.3, libtorch, llama.cpp, stable-diffusion.cpp
     // vào kho của koharu (thư mục cache của người dùng) — vài GB.
@@ -465,10 +514,14 @@ async fn main() -> anyhow::Result<()> {
             baberu: None,
             inpainter: None,
             translator: None,
+            colorizer: None,
+            denoiser: None,
         })),
         settings: Arc::new(Mutex::new(Settings::load(&config_path()))),
         runtime: tokio::runtime::Handle::current(),
+        colorize_last: Arc::new(Mutex::new(Instant::now())),
     };
+    let idle = state.clone();
 
     let app = Router::new()
         .route("/", get(test_page))
@@ -482,12 +535,52 @@ async fn main() -> anyhow::Result<()> {
         .route("/inpaint-region", post(inpaint_region_handler))
         .route("/colorize", post(colorize_handler))
         .route("/translate", post(translate_handler))
+        .route("/update-check", get(update_check))
+        .route("/update", post(update_apply))
+        .route("/restart", post(restart_handler))
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .layer(CorsLayer::very_permissive())
         .layer(middleware::from_fn(add_pna_header))
         .with_state(state);
 
-    tracing::info!("bản thử koharu mới: http://{bind}  (mở trong trình duyệt để test)");
+    // Bỏ hai phiên tô màu sau một lúc không dùng; lần /colorize sau nạp lại (1–2 giây).
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            let quiet = idle
+                .colorize_last
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed()
+                .as_secs();
+            if quiet < COLORIZE_IDLE_SECS {
+                continue;
+            }
+            // Đang có request dùng GPU thì để lượt sau.
+            if let Ok(mut models) = idle.models.try_lock()
+                && (models.colorizer.is_some() || models.denoiser.is_some())
+            {
+                models.colorizer = None;
+                models.denoiser = None;
+                tracing::info!("tô màu không dùng {quiet}s — đã bỏ model, trả VRAM");
+            }
+        }
+    });
+
+    // Chỉ ghi log; người dùng tự bấm cập nhật trên trang cài đặt. Lỗi mạng bỏ qua.
+    let page = bind.clone();
+    tokio::spawn(async move {
+        if let Ok(Ok((current, latest))) = tokio::task::spawn_blocking(update::check_latest).await
+            && update::newer(&current, &latest)
+        {
+            tracing::info!("có bản mới: v{current} -> v{latest} (mở http://{page} để cập nhật)");
+        }
+    });
+
+    tracing::info!(
+        "MC-Trans OCR helper v{}: http://{bind}  (mở trong trình duyệt để cài đặt / thử)",
+        env!("CARGO_PKG_VERSION")
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -1275,9 +1368,8 @@ async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
         "name": "mctrans-ocr-helper",
-        "version": concat!(env!("CARGO_PKG_VERSION"), "-koharu-next"),
+        "version": env!("CARGO_PKG_VERSION"),
         "device": s.device.description,
-        "spike": true,
         "backend": s.device.backend,
         "ocr": settings.ocr,
         "inpainter": settings.inpainter,
@@ -1285,6 +1377,7 @@ async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
         "grow": settings.grow,
         // Có /translate: MC-Trans dựa vào đây để mở lựa chọn "dịch bằng helper".
         "translate": true,
+        "colorize": true,
         "translator": settings.translator,
         "target": settings.target,
         "loaded": loaded,
@@ -1696,12 +1789,225 @@ async fn translate_handler(
     .await?
 }
 
-/// Tô màu chạy bằng ONNX Runtime, không liên quan tới koharu — bản thử không có.
-async fn colorize_handler() -> AppError {
-    AppError(
-        StatusCode::NOT_IMPLEMENTED,
-        "bản thử koharu mới không có /colorize — dùng helper ở cổng 7842".into(),
-    )
+// ---------------------------------------------------------------------------
+// Tô màu (ONNX Runtime + DirectML, không liên quan tới koharu) — chép từ helper 0.1.x
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ColorizeResponse {
+    colorized_image: String,
+}
+
+/// Thư mục `colorize` cạnh file exe: nơi các file của phần tô màu được tải về.
+fn colorize_dir() -> PathBuf {
+    config_path().with_file_name("colorize")
+}
+
+/// Các thư mục dữ liệu helper 0.1.x có thể đã dùng trên máy này. Người cập nhật
+/// từ bản đó đã có sẵn các file tô màu ở một trong các chỗ này.
+fn legacy_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(root) = std::env::var("MCTRANS_HELPER_ROOT")
+        && !root.trim().is_empty()
+    {
+        dirs.push(PathBuf::from(root.trim()));
+    }
+    if let Ok(pointer) = std::fs::read_to_string(config_path().with_file_name("data-dir.txt"))
+        && !pointer.trim().is_empty()
+    {
+        dirs.push(PathBuf::from(pointer.trim()));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("mctrans-ocr-helper"));
+    }
+    dirs
+}
+
+/// Đường dẫn tới file `name` của phần tô màu: bản có sẵn cạnh file exe, bản helper
+/// 0.1.x đã tải (chép sang, để thư mục cũ xoá được), hoặc tải về một lần. Blocking.
+fn ensure_asset(name: &str) -> anyhow::Result<PathBuf> {
+    let home = colorize_dir();
+    let exe_dir = home.parent().map(Path::to_owned).unwrap_or_default();
+    for candidate in [home.join(name), exe_dir.join(name), exe_dir.join("models").join(name)] {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    std::fs::create_dir_all(&home)
+        .with_context(|| format!("không tạo được {}", home.display()))?;
+    let dest = home.join(name);
+    // Ghi ra file tạm rồi đổi tên: file dở dang không bao giờ mang tên thật.
+    let part = home.join(format!("{name}.part"));
+
+    for old in legacy_data_dirs().into_iter().map(|dir| dir.join(name)) {
+        if old.is_file() && std::fs::copy(&old, &part).is_ok() {
+            std::fs::rename(&part, &dest)?;
+            tracing::info!("dùng lại {name} của helper cũ ({})", old.display());
+            return Ok(dest);
+        }
+    }
+
+    let url = format!("{COLORIZE_BASE}/{name}");
+    tracing::info!("tải {name} → {}", dest.display());
+    let response = ureq::get(&url)
+        .call()
+        .with_context(|| format!("không tải được {url}"))?;
+    let expected: Option<u64> = response
+        .header("content-length")
+        .and_then(|length| length.parse().ok());
+    let mut file = std::fs::File::create(&part)
+        .with_context(|| format!("không ghi được {}", part.display()))?;
+    let written = std::io::copy(&mut response.into_reader(), &mut file)
+        .with_context(|| format!("tải {name} bị đứt giữa chừng"))?;
+    drop(file);
+    if let Some(expected) = expected
+        && written != expected
+    {
+        let _ = std::fs::remove_file(&part);
+        anyhow::bail!("tải {name} bị đứt giữa chừng ({written} / {expected} byte)");
+    }
+    std::fs::rename(&part, &dest)?;
+    Ok(dest)
+}
+
+/// Nạp model tô màu ở lần dùng đầu. Blocking.
+fn ensure_colorizer(models: &mut Models) -> anyhow::Result<()> {
+    if models.colorizer.is_some() {
+        return Ok(());
+    }
+    let ort_dll = ensure_asset(ORT_DLL_FILE)?;
+    let directml = ensure_asset(DIRECTML_DLL_FILE)?; // onnxruntime tự nạp
+    let onnx = ensure_asset(COLORIZER_FILE)?;
+
+    // Chỉ cho `ort` (load-dynamic) file onnxruntime.dll của mình, và thêm thư mục
+    // của hai DLL vào PATH để DirectML.dll tải về được tìm thấy trước bản cũ hơn
+    // trong System32.
+    static RUNTIME: std::sync::Once = std::sync::Once::new();
+    RUNTIME.call_once(|| {
+        let mut path: Vec<PathBuf> = [&ort_dll, &directml]
+            .into_iter()
+            .filter_map(|dll| dll.parent().map(Path::to_owned))
+            .collect();
+        path.dedup();
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        // SAFETY: đổi biến môi trường khi các luồng khác đang chạy là lý do `set_var`
+        // là unsafe. Helper 0.1.x làm đúng như vậy ở cùng thời điểm (lần /colorize
+        // đầu tiên); ở đây nó chạy một lần, trong lúc giữ khoá model.
+        unsafe {
+            std::env::set_var("ORT_DYLIB_PATH", &ort_dll);
+            if let Ok(joined) = std::env::join_paths(path) {
+                std::env::set_var("PATH", joined);
+            }
+        }
+    });
+
+    tracing::info!("nạp model tô màu {}", onnx.display());
+    models.colorizer = Some(colorize::load(&onnx)?);
+    Ok(())
+}
+
+/// Nạp bộ lọc nhiễu FFDNet. `ensure_colorizer` đã chuẩn bị ONNX Runtime.
+fn ensure_denoiser(models: &mut Models) -> anyhow::Result<()> {
+    if models.denoiser.is_some() {
+        return Ok(());
+    }
+    let onnx = ensure_asset(DENOISER_FILE)?;
+    tracing::info!("nạp bộ lọc nhiễu {}", onnx.display());
+    models.denoiser = Some(colorize::load(&onnx)?);
+    Ok(())
+}
+
+/// POST /colorize (file[, size, denoise]) — tô màu một trang đen trắng.
+/// `size` = cạnh ngắn của ảnh đưa vào model (lớn hơn = nét hơn và chậm hơn; mặc
+/// định 768). `denoise=true` chạy FFDNet trước (sạch hơn với bản scan có tram).
+/// Dải webtoon dài được cắt thành mảnh (`smart_tiles`) rồi ghép lại.
+async fn colorize_handler(
+    State(s): State<AppState>,
+    mut form: Multipart,
+) -> Result<Json<ColorizeResponse>, AppError> {
+    let mut img_bytes: Option<Vec<u8>> = None;
+    let mut size: Option<u32> = None;
+    let mut denoise = false;
+    while let Some(field) = form.next_field().await.map_err(AppError::bad)? {
+        match field.name() {
+            Some("file") => img_bytes = Some(field.bytes().await.map_err(AppError::bad)?.to_vec()),
+            Some("size") => size = field.text().await.map_err(AppError::bad)?.trim().parse().ok(),
+            Some("denoise") => denoise = field.text().await.map_err(AppError::bad)?.trim() == "true",
+            _ => {}
+        }
+    }
+    let bytes = img_bytes.ok_or_else(|| AppError::bad("thiếu trường 'file'"))?;
+    let img = image::load_from_memory(&bytes).map_err(AppError::bad)?;
+    // `fit32` trong colorize.rs làm tròn lên bội số của 32.
+    let short = size.unwrap_or(768).clamp(384, 1536);
+
+    on_gpu(&s, move |models, state| {
+        ensure_colorizer(models)?;
+        if denoise {
+            ensure_denoiser(models)?;
+        }
+        let Models { colorizer, denoiser, .. } = models;
+        let colorizer = colorizer.as_mut().context("model tô màu chưa nạp")?;
+        let mut denoiser = if denoise { denoiser.as_mut() } else { None };
+
+        let (w, h) = (img.width(), img.height());
+        let mut out = RgbImage::new(w, h);
+        for (y0, y1) in smart_tiles(&img) {
+            let tile = img.crop_imm(0, y0, w, y1 - y0);
+            let colored = colorize::colorize_tile(colorizer, denoiser.as_deref_mut(), &tile, short)?;
+            imageops::overlay(&mut out, &colored, 0, y0 as i64);
+        }
+        // Giữ model qua các trang liên tiếp; bộ đếm không dùng tính từ đây.
+        *state.colorize_last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        Ok(ColorizeResponse {
+            colorized_image: to_data_url_png(&DynamicImage::ImageRgb8(out))?,
+        })
+    })
+    .await
+    .map(Json)
+}
+
+// ---------------------------------------------------------------------------
+// Cập nhật, khởi động lại
+// ---------------------------------------------------------------------------
+
+async fn update_check() -> Result<Json<serde_json::Value>, AppError> {
+    let (current, latest) = tokio::task::spawn_blocking(update::check_latest)
+        .await
+        .map_err(AppError::internal)?
+        .map_err(|error| AppError::internal(format!("{error:#}")))?;
+    let available = update::newer(&current, &latest);
+    Ok(Json(serde_json::json!({ "current": current, "latest": latest, "available": available })))
+}
+
+/// POST /update — tải bản mới nhất, thay file exe rồi tự khởi động lại.
+async fn update_apply() -> Result<Json<serde_json::Value>, AppError> {
+    let version = tokio::task::spawn_blocking(update::run_self_update)
+        .await
+        .map_err(AppError::internal)?
+        .map_err(|error| AppError::internal(format!("{error:#}")))?;
+    tokio::spawn(async {
+        // Để câu trả lời HTTP đi hết đã.
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        tracing::info!("đã cài bản mới — khởi động lại");
+        update::relaunch_and_exit();
+    });
+    Ok(Json(serde_json::json!({ "ok": true, "version": version, "restarting": true })))
+}
+
+/// POST /restart — chạy lại helper. Chờ request đang dùng GPU xong đã.
+async fn restart_handler(State(s): State<AppState>) -> Json<serde_json::Value> {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            let _busy = s.models.lock().unwrap_or_else(|e| e.into_inner());
+            tracing::info!("khởi động lại theo yêu cầu từ trang cài đặt");
+            update::relaunch_and_exit();
+        })
+        .await;
+    });
+    Json(serde_json::json!({ "ok": true, "restarting": true }))
 }
 
 // ---------------------------------------------------------------------------

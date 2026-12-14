@@ -22,3 +22,4 @@ run.log
 /next-spike/target/
 /next-spike/.tools/
 /next-spike/out/
+/next-spike/dist/
