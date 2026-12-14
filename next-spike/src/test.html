@@ -52,6 +52,9 @@
   ol { margin: 10px 0 0; padding-left: 28px; }
   li { margin-bottom: 4px; overflow-wrap: anywhere; }
   li.sfx { color: var(--sfx-box); }
+  li .tr { color: var(--accent); }
+  textarea { background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+             border-radius: 6px; padding: 5px 8px; }
   code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 </style>
 </head>
@@ -62,11 +65,7 @@
 <div class="bar">
   <input type="file" id="file" accept="image/*">
   <label>Bộ đọc
-    <select id="ocr">
-      <option value="hayai">Hayai (Nhật / Trung / Hàn / Anh)</option>
-      <option value="manga-ocr-ar">manga-ocr-ar (Nhật)</option>
-      <option value="baberu">Baberu (Nhật)</option>
-    </select>
+    <select id="ocr"></select>
   </label>
   <label>Thứ tự đọc
     <select id="direction">
@@ -75,20 +74,82 @@
       <option value="ltr">Trái → phải</option>
     </select>
   </label>
-  <label><input type="checkbox" id="inpaint"> Xoá chữ</label>
+  <label><input type="checkbox" id="inpaint"> Xoá chữ bằng
+    <select id="inpainter"></select>
+  </label>
+  <label title="Như Koharu: giấy trơn và dải chuyển màu được tô thẳng, không qua model. Tắt thì khối nào cũng qua model.">
+    <input type="checkbox" id="flat" checked> Tô phẳng giấy trơn</label>
   <label>Nới mặt nạ <input type="number" id="grow" min="0" max="30" value="3"> px</label>
   <label><input type="checkbox" id="skipSfx"> Bỏ tiếng động</label>
-  <label><input type="checkbox" id="compare" checked> So với helper cũ
+  <label><input type="checkbox" id="compare"> So với helper cũ
     <input type="text" id="oldUrl" value="http://127.0.0.1:7842" size="22"></label>
   <button id="run" disabled>Chạy</button>
-  <button id="setDefault" type="button" title="MC-Trans không gửi tên bộ đọc, nên dùng bộ mặc định này">Đặt bộ đọc làm mặc định</button>
+  <button id="setDefault" type="button" title="MC-Trans không gửi tên model, nên dùng các lựa chọn mặc định này">Đặt các lựa chọn làm mặc định</button>
 </div>
+<div class="bar" id="promptRow" hidden>
+  <label style="flex:1">Lời nhắc cho model sinh ảnh
+    <textarea id="prompt" rows="2" style="width:100%;font:inherit"></textarea></label>
+</div>
+<div class="bar">
+  <label>Model dịch
+    <select id="translator"></select>
+  </label>
+  <label>Sang <input type="text" id="target" size="6" title="Thẻ ngôn ngữ: vi, en, zh-TW…"></label>
+  <label title="Đưa cả ảnh trang cho model (chỉ model có bộ đọc ảnh; tải thêm bộ đọc ảnh ở lần đầu)">
+    <input type="checkbox" id="vision"> Cho model xem trang</label>
+  <label>Suy luận
+    <select id="reasoning">
+      <option value="">Theo model</option>
+      <option value="off">Tắt</option>
+      <option value="low">Thấp</option>
+      <option value="medium">Vừa</option>
+      <option value="high">Cao</option>
+    </select>
+  </label>
+  <button id="translate" disabled title="Dịch các khối chữ vừa đọc ở cột “koharu mới”">Dịch</button>
+  <span class="meta" id="translateMeta" style="margin:0"></span>
+  <label style="flex-basis:100%">Chỉ dẫn thêm cho model dịch
+    <textarea id="instructions" rows="2" style="width:100%;font:inherit"
+      placeholder="Ví dụ: giữ nguyên tên riêng; xưng hô anh – em."></textarea></label>
+</div>
+<p class="sub" id="note" hidden>Model sinh ảnh tải vài GB ở lần dùng đầu và mất vài giây cho mỗi vùng chữ; nó vẽ lại cả vùng theo lời nhắc, nên nét vẽ quanh chữ có thể đổi nhẹ.</p>
 
 <div class="cols" id="cols"></div>
 
 <script>
 const $ = (id) => document.getElementById(id)
 let pageUrl = null
+let catalogue = null
+// Kết quả của cột “koharu mới” — thứ nút Dịch gửi đi.
+let latest = null
+
+// Các model chọn được: cùng danh sách với trang Settings của app Koharu.
+async function models() {
+  catalogue = await (await fetch('/models')).json()
+  const fill = (id, items, text) => {
+    $(id).replaceChildren(...items.map((item) => {
+      const option = document.createElement('option')
+      option.value = item.id
+      option.textContent = text(item)
+      return option
+    }))
+  }
+  fill('ocr', catalogue.ocr, (m) => `${m.label} (${m.languages})`)
+  fill('inpainter', catalogue.inpainter, (m) => m.label)
+  // Model chuyên dịch đứng trước; dấu ✓ là file đã có trên máy, chưa có thì lần
+  // dùng đầu sẽ tải về.
+  fill('translator', catalogue.translator, (m) =>
+    `${m.downloaded ? '✓ ' : ''}${m.label}${m.translation ? '' : ' (đa dụng)'}${m.vision ? ' · đọc ảnh' : ''}`)
+}
+
+function generative() {
+  const chosen = catalogue?.inpainter.find((m) => m.id === $('inpainter').value)
+  return Boolean(chosen?.generative)
+}
+
+function promptRow() {
+  $('promptRow').hidden = $('note').hidden = !generative()
+}
 
 async function health() {
   try {
@@ -97,8 +158,9 @@ async function health() {
     const vram = h.vram ? ` · VRAM trống ${gb(h.vram.free)} / ${gb(h.vram.total)} GB` : ''
     $('health').textContent =
       `${h.device} · bộ đọc mặc định: ${h.ocr} · đã nạp: ${h.loaded.join(', ')}${vram}`
-    $('ocr').value = h.ocr
-    $('grow').value = h.grow
+    const inpaintNote = h.loaded.includes(h.inpainter) ? '' : ` · model xoá chữ mặc định: ${h.inpainter}`
+    $('health').textContent += inpaintNote
+    if (!h.loaded.includes(h.translator)) $('health').textContent += ` · model dịch mặc định: ${h.translator}`
   } catch (e) {
     $('health').textContent = 'Không hỏi được /health: ' + e
   }
@@ -115,10 +177,69 @@ $('setDefault').onclick = async () => {
   await fetch('/config', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ ocr: $('ocr').value, grow: Number($('grow').value) || 0 }),
+    body: JSON.stringify({
+      ocr: $('ocr').value,
+      inpainter: $('inpainter').value,
+      prompt: $('prompt').value,
+      flat: $('flat').checked,
+      grow: Number($('grow').value) || 0,
+      translator: $('translator').value,
+      target: $('target').value.trim() || 'vi',
+      instructions: $('instructions').value,
+      vision: $('vision').checked,
+      reasoning: $('reasoning').value,
+    }),
+  }).then(async (res) => {
+    if (!res.ok) alert((await res.json()).error || res.status)
   })
   health()
 }
+
+$('translate').onclick = async () => {
+  if (!latest) return
+  const { col, data } = latest
+  const meta = $('translateMeta')
+  const form = new FormData()
+  form.append('texts', JSON.stringify(data.boxes.map((b) => b.text)))
+  form.append('translator', $('translator').value)
+  form.append('target', $('target').value.trim() || 'vi')
+  form.append('instructions', $('instructions').value)
+  form.append('vision', String($('vision').checked))
+  form.append('reasoning', $('reasoning').value)
+  if ($('vision').checked) form.append('file', $('file').files[0])
+  $('translate').disabled = true
+  meta.className = 'meta'
+  meta.textContent = 'Đang dịch… (lần đầu dùng một model sẽ tải nó về, vài GB)'
+  const started = performance.now()
+  try {
+    const res = await fetch('/translate', { method: 'POST', body: form })
+    const out = await res.json()
+    if (!res.ok) throw new Error(out.error || res.status)
+    col.querySelectorAll('ol li').forEach((li, i) => {
+      li.querySelector('.tr')?.remove()
+      const line = document.createElement('div')
+      line.className = 'tr'
+      line.textContent = '→ ' + (out.translations[i] || '')
+      li.appendChild(line)
+    })
+    const wall = ((performance.now() - started) / 1000).toFixed(2)
+    meta.textContent = `${out.translator} → ${out.target} · ${wall} s` +
+      (out.loadMs ? ` (nạp model ${(out.loadMs / 1000).toFixed(1)} s)` : '') +
+      ` · ${out.inputTokens ?? '?'} token vào, ${out.outputTokens ?? '?'} ra` +
+      (out.vision ? ' · có xem ảnh trang' : '')
+  } catch (e) {
+    meta.className = 'meta err'
+    meta.textContent = 'Lỗi: ' + e.message
+  }
+  $('translate').disabled = false
+  // Danh sách model: model vừa dùng giờ đã có trên máy.
+  const chosen = $('translator').value
+  await models().catch(() => {})
+  $('translator').value = chosen
+  health()
+}
+
+$('inpainter').onchange = promptRow
 
 function column(title) {
   const col = document.createElement('div')
@@ -158,6 +279,11 @@ function show(col, data, wallMs) {
   const parts = [`${boxes.length} khối`, `${(wallMs / 1000).toFixed(2)} s`]
   if (t) parts.push(`dò ${t.detectMs} ms · đọc ${t.ocrMs} ms` + (t.inpaintMs ? ` · xoá ${t.inpaintMs} ms` : ''))
   if (data.engine) parts.push(data.engine)
+  const c = data.cleanup
+  if (c) {
+    parts.push(`${data.inpainter}: ${c.color} khối tô màu giấy, ${c.smooth} tô chuyển màu, ` +
+      `${c.model} qua model (${c.windows} lượt)`)
+  }
   col.querySelector('.meta').textContent = parts.join(' · ')
 
   const views = [['Trang + khung', pageUrl, true]]
@@ -201,6 +327,10 @@ async function call(base, title, extra) {
     const data = await res.json()
     if (!res.ok) throw new Error(data.error || res.status)
     show(col, data, performance.now() - started)
+    if (!base) {
+      latest = { col, data }
+      $('translate').disabled = !data.boxes?.length
+    }
   } catch (e) {
     const meta = col.querySelector('.meta')
     meta.className = 'meta err'
@@ -211,9 +341,19 @@ async function call(base, title, extra) {
 $('run').onclick = async () => {
   $('run').disabled = true
   $('cols').innerHTML = ''
+  latest = null
+  $('translate').disabled = true
+  $('translateMeta').textContent = ''
   // Lần lượt, không song song: hai bản dùng chung một GPU, chạy cùng lúc thì
   // thời gian đo không còn so được.
-  await call('', 'koharu mới', { ocr: $('ocr').value, grow: $('grow').value })
+  const extra = {
+    ocr: $('ocr').value,
+    grow: $('grow').value,
+    inpainter: $('inpainter').value,
+    flat: String($('flat').checked),
+  }
+  if (generative()) extra.prompt = $('prompt').value
+  await call('', 'koharu mới', extra)
   if ($('compare').checked) {
     await call($('oldUrl').value.replace(/\/+$/, ''), 'Helper hiện tại (Candle)', {})
   }
@@ -221,7 +361,31 @@ $('run').onclick = async () => {
   health()
 }
 
-health()
+// Các ô chọn lấy giá trị mặc định của server MỘT lần lúc mở trang; sau đó
+// /health chỉ cập nhật dòng trạng thái, không ghi đè thứ người dùng vừa chọn.
+async function start() {
+  try {
+    await models()
+    const config = await (await fetch('/config')).json()
+    $('ocr').value = config.ocr
+    $('inpainter').value = config.inpainter
+    $('prompt').value = config.prompt
+    $('flat').checked = config.flat
+    $('grow').value = config.grow
+    $('translator').value = config.translator
+    $('target').value = config.target
+    $('instructions').value = config.instructions
+    $('vision').checked = config.vision
+    $('reasoning').value = config.reasoning
+    promptRow()
+  } catch (e) {
+    $('health').textContent = 'Không hỏi được server: ' + e
+    return
+  }
+  health()
+}
+
+start()
 </script>
 </body>
 </html>
