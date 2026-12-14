@@ -25,9 +25,15 @@
 //! Qwen-Image 2.1 Uncensored / Ideogram 4.6 dev. Xoá chữ theo cách của app
 //! Koharu — xem `cleanup/mod.rs`. Dịch bằng model ngôn ngữ tại máy (llama.cpp),
 //! theo bước dịch của app Koharu — xem `translate.rs`.
+//!
+//! Máy không có GPU nào koharu dùng được thì helper chạy bằng CPU (`cpu.rs`): dò,
+//! đọc, xoá chữ bằng LaMa; không dịch. Mọi lượt tải in tiến trình ra log
+//! (`progress.rs`).
 
 mod cleanup;
 mod colorize;
+mod cpu;
+mod progress;
 mod room;
 mod translate;
 mod update;
@@ -61,7 +67,7 @@ use koharu_ml::{
     qwen_image::{self, QwenImage},
     qwen_image_uncensored::{self, QwenImageUncensored},
 };
-use koharu_runtime::Device;
+use koharu_runtime::{Backend, Device};
 use kurbo::{Affine, BezPath};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
@@ -414,6 +420,12 @@ struct AppState {
 }
 
 impl AppState {
+    /// Chế độ CPU (xem cpu.rs): không dịch, không model xoá chữ sinh ảnh, và không
+    /// được gọi vào llama.cpp — binding của nó chưa nạp.
+    fn cpu(&self) -> bool {
+        self.device.backend == Backend::Cpu
+    }
+
     fn settings(&self) -> Settings {
         self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -489,11 +501,35 @@ async fn run() -> anyhow::Result<()> {
 
     // Lần chạy đầu: tải CUDA 13.3, libtorch, llama.cpp, stable-diffusion.cpp
     // vào kho của koharu (thư mục cache của người dùng) — vài GB.
-    tracing::info!("chuẩn bị GPU (lần đầu sẽ tải các thư viện native, có thể lâu)…");
+    // Mọi lượt tải từ đây in tiến trình ra log.
+    progress::watch();
     let started = Instant::now();
-    let device = koharu_runtime::device().await.context("không dùng được GPU")?;
+    let device = if cpu::forced() {
+        tracing::info!("MCTRANS_HELPER_CPU: chạy bằng CPU dù máy có GPU hay không…");
+        cpu::start().await.context("không khởi động được chế độ CPU")?
+    } else {
+        tracing::info!("chuẩn bị GPU (lần đầu sẽ tải vài GB thư viện native; tiến trình in bên dưới)…");
+        match koharu_runtime::device().await {
+            Ok(device) => device,
+            Err(error) => {
+                // Lỗi vì máy không có GPU dùng được thì chạy CPU; còn một GPU dùng
+                // được mà khởi động hỏng thì báo lỗi đó.
+                let gpus = koharu_runtime::hardware().await;
+                if !cpu::falls_back(&gpus) {
+                    return Err(error.context(
+                        "không dùng được GPU (đặt MCTRANS_HELPER_CPU=1 để chạy bằng CPU)",
+                    ));
+                }
+                tracing::warn!("không có GPU dùng được ({error:#})");
+                tracing::warn!(
+                    "chạy bằng CPU: dò chữ, đọc chữ và xoá chữ (LaMa) chậm hơn; không dịch bằng helper"
+                );
+                cpu::start().await.context("không khởi động được chế độ CPU")?
+            }
+        }
+    };
     tracing::info!(
-        "GPU: {} ({:?}) — sẵn sàng sau {:.1}s",
+        "thiết bị: {} ({:?}) — sẵn sàng sau {:.1}s",
         device.description,
         device.backend,
         started.elapsed().as_secs_f32()
@@ -1306,10 +1342,19 @@ impl Form {
     }
 
     /// Cách xoá chữ: của request, thiếu gì thì lấy ở cấu hình.
-    fn erase(&self, settings: &Settings) -> Result<Erase, AppError> {
+    ///
+    /// Ở chế độ CPU (`cpu`) chỉ có LaMa: model sinh ảnh chạy trên
+    /// stable-diffusion.cpp, thứ không được nạp ở đó.
+    fn erase(&self, settings: &Settings, cpu: bool) -> Result<Erase, AppError> {
         let name = self.inpainter.as_deref().unwrap_or(&settings.inpainter);
         let kind = InpaintKind::parse(name)
             .ok_or_else(|| AppError::bad(format!("model xoá chữ '{name}' không có")))?;
+        let kind = if cpu && kind.generative() {
+            tracing::warn!("chế độ CPU không có {}: xoá chữ bằng LaMa", kind.label());
+            InpaintKind::Lama
+        } else {
+            kind
+        };
         Ok(Erase {
             kind,
             prompt: self.prompt.clone().unwrap_or_else(|| settings.prompt.clone()),
@@ -1344,10 +1389,15 @@ async fn test_page() -> Html<&'static str> {
 
 async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
     let state = s.clone();
-    // Đọc bộ nhớ GPU qua llama.cpp; không giữ khoá model.
-    let memory = tokio::task::spawn_blocking(move || state.device.memory())
-        .await
-        .ok();
+    // Đọc bộ nhớ GPU qua llama.cpp; không giữ khoá model. Ở chế độ CPU llama.cpp
+    // không được nạp: không có gì để đọc.
+    let memory = if s.cpu() {
+        None
+    } else {
+        tokio::task::spawn_blocking(move || state.device.memory())
+            .await
+            .ok()
+    };
     let settings = s.settings();
     let loaded: Vec<String> = match s.models.try_lock() {
         Ok(models) => [
@@ -1372,11 +1422,12 @@ async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
         "device": s.device.description,
         "backend": s.device.backend,
         "ocr": settings.ocr,
-        "inpainter": settings.inpainter,
+        "inpainter": if s.cpu() { InpaintKind::Lama.name() } else { settings.inpainter.as_str() },
         "flat": settings.flat,
         "grow": settings.grow,
         // Có /translate: MC-Trans dựa vào đây để mở lựa chọn "dịch bằng helper".
-        "translate": true,
+        // Chế độ CPU không có model dịch.
+        "translate": !s.cpu(),
         "colorize": true,
         "translator": settings.translator,
         "target": settings.target,
@@ -1450,7 +1501,7 @@ async fn ocr_page(
     let settings = s.settings();
     let kind = form.ocr_kind(&settings)?;
     let want_inpaint = form.inpaint.unwrap_or(false);
-    let how = form.erase(&settings)?;
+    let how = form.erase(&settings, s.cpu())?;
     let direction = form.direction.clone().unwrap_or_else(|| "auto".into());
     let skip_sfx = form.skip_sfx;
 
@@ -1595,7 +1646,7 @@ async fn inpaint_handler(
 ) -> Result<Json<InpaintResponse>, AppError> {
     let mut form = read_form(form).await?;
     let img = form.image()?;
-    let how = form.erase(&s.settings())?;
+    let how = form.erase(&s.settings(), s.cpu())?;
     clean(&s, img, how, None).await
 }
 
@@ -1606,7 +1657,7 @@ async fn inpaint_region_handler(
 ) -> Result<Json<InpaintResponse>, AppError> {
     let mut form = read_form(form).await?;
     let img = form.image()?;
-    let how = form.erase(&s.settings())?;
+    let how = form.erase(&s.settings(), s.cpu())?;
     let boxes = form
         .pixel_boxes(img.width() as f32, img.height() as f32)?
         .into_iter()
@@ -1682,6 +1733,11 @@ async fn translate_handler(
     State(s): State<AppState>,
     form: Multipart,
 ) -> Result<Json<TranslateResponse>, AppError> {
+    if s.cpu() {
+        return Err(AppError::bad(
+            "helper đang chạy bằng CPU: không có model dịch (cần GPU)",
+        ));
+    }
     let form = read_form(form).await?;
     let settings = s.settings();
     let texts: Vec<String> = serde_json::from_str(
@@ -1858,7 +1914,8 @@ fn ensure_asset(name: &str) -> anyhow::Result<PathBuf> {
         .and_then(|length| length.parse().ok());
     let mut file = std::fs::File::create(&part)
         .with_context(|| format!("không ghi được {}", part.display()))?;
-    let written = std::io::copy(&mut response.into_reader(), &mut file)
+    let mut reader = progress::Counted::new(response.into_reader(), name, expected.unwrap_or(0));
+    let written = std::io::copy(&mut reader, &mut file)
         .with_context(|| format!("tải {name} bị đứt giữa chừng"))?;
     drop(file);
     if let Some(expected) = expected

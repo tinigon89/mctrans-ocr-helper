@@ -167,7 +167,12 @@ async function health() {
       `${h.device} · bộ đọc mặc định: ${h.ocr} · đã nạp: ${h.loaded.join(', ')}${vram}`
     const inpaintNote = h.loaded.includes(h.inpainter) ? '' : ` · model xoá chữ mặc định: ${h.inpainter}`
     $('health').textContent += inpaintNote
-    if (!h.loaded.includes(h.translator)) $('health').textContent += ` · model dịch mặc định: ${h.translator}`
+    if (h.backend?.kind === 'cpu') {
+      // Chế độ CPU: không có llama.cpp / stable-diffusion.cpp.
+      $('health').textContent += ' · chế độ CPU: chậm hơn GPU nhiều lần, không dịch, xoá chữ chỉ có LaMa'
+    } else if (!h.loaded.includes(h.translator)) {
+      $('health').textContent += ` · model dịch mặc định: ${h.translator}`
+    }
   } catch (e) {
     $('health').textContent = 'Không hỏi được /health: ' + e
   }

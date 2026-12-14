@@ -6,7 +6,7 @@
 # file zip khi tự cập nhật (xem src/update.rs): đừng đổi.
 [package]
 name = "mctrans-ocr-helper"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 publish = false
 
@@ -22,6 +22,17 @@ koharu-runtime = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658f
 koharu-llm = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
 # Schema của câu trả lời đi qua koharu-llm: phải cùng phiên bản với nó.
 schemars = "1.2.3"
+
+# Chế độ CPU (src/cpu.rs): helper tự tải và nạp libtorch bản CPU, việc mà
+# koharu-runtime chỉ làm cho GPU. Binding của libtorch — cùng commit; còn lại là
+# cùng phiên bản koharu dùng.
+koharu-torch-sys = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
+libloading = "0.9"
+tar = "0.4"
+flate2 = "1"
+dirs = "7"
+# Nghe luồng `koharu_runtime::transfers()` để in tiến trình tải (src/progress.rs).
+futures = "0.3"
 
 # Tô màu (manga-colorization-v2) bằng ONNX Runtime bản DirectML, nạp lúc chạy.
 # Cùng phiên bản với helper 0.1.x: onnxruntime.dll tải về là bản 1.22.x.

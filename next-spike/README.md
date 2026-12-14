@@ -12,10 +12,10 @@ chữ, xoá chữ, tô màu và dịch truyện tranh bằng GPU. Từ **0.2.0**
 | Xoá chữ | LaMa / AOT, cả trang một lần | như app Koharu (xem dưới): LaMa / FLUX.3 Klein / Qwen-Image 2.1 Turbo / Qwen-Image 2.1 Uncensored / Ideogram 4.6 dev |
 | Dịch | không có | model ngôn ngữ chạy tại máy (`/translate`, xem dưới): Index-Translate, HY-MT3, PLaMo, Gemma 4, Qwen… |
 | Tô màu | manga-colorization-v2 (ONNX Runtime + DirectML) | như 0.1.x |
-| Không có GPU | chạy được trên CPU | **không khởi động** |
+| Không có GPU | chạy được trên CPU | từ 0.2.1: chế độ CPU (dò, đọc, xoá chữ bằng LaMa; không dịch) — xem dưới |
 | Hệ điều hành | Windows, Linux, macOS | mới build và chạy thử trên Windows |
 
-Máy không có GPU phù hợp, Linux và macOS: dùng tiếp
+Linux và macOS: dùng tiếp
 [v0.1.16](https://github.com/tinigon89/mctrans-ocr-helper/releases/tag/v0.1.16).
 
 ## Chạy
@@ -30,9 +30,54 @@ còn trống nhiều chỗ, chạy `run.bat`. Trang cài đặt và chạy thử
   mục `colorize` cạnh file exe (khoảng 160 MB; nếu máy còn dữ liệu của helper 0.1.x thì
   chép từ đó sang).
 - Các lựa chọn mặc định nằm trong `config.json` cạnh file exe.
+- Từ 0.2.1 mỗi lượt tải lớn in tiến trình ra cửa sổ helper vài giây một dòng
+  (`đang tải …: 312 / 1031 MB (30%)`); bản 0.2.0 đứng im ở dòng "chuẩn bị GPU" cho tới
+  khi tải xong.
 
-Yêu cầu GPU: NVIDIA từ Turing (RTX 20xx) với driver R610 trở lên, hoặc AMD / Vulkan.
-Không có GPU thì bản này không chạy.
+### GPU nào chạy được
+
+| Máy | Helper chạy thế nào |
+|---|---|
+| NVIDIA từ Turing — GTX 16xx, RTX 20xx trở lên — với driver R610 trở lên (CUDA 13.3) | mọi thứ trên GPU |
+| AMD có trong danh sách ROCm 10.1 | trên GPU (theo koharu; chưa thử ở đây) |
+| Card khác có Vulkan: GTX 10xx trở về trước, Intel, AMD cũ | chế độ Vulkan của koharu: model dịch trên GPU, dò / đọc / xoá chữ trên CPU (chưa thử ở đây) |
+| Không có GPU nào koharu dùng được | **chế độ CPU** (từ 0.2.1) |
+
+### Chế độ CPU (từ 0.2.1)
+
+Khi koharu không tìm được GPU nào dùng được, helper tự tải libtorch bản CPU (khoảng
+70 MB, thay cho 3,7 GB của bản GPU) và chạy dò chữ, đọc chữ, xoá chữ bằng LaMa trên
+CPU (`src/cpu.rs`). `/health` trả `"backend": {"kind": "cpu"}`.
+
+- **Không có** dịch bằng helper (`/health` trả `"translate": false`, `/translate` trả
+  lỗi 400) và các model xoá chữ sinh ảnh (request chọn chúng được xoá bằng LaMa):
+  cả hai chạy trên llama.cpp / stable-diffusion.cpp, mà koharu không phát hành bản CPU
+  của hai thư viện đó.
+- Một GPU dùng được mà khởi động hỏng (mất mạng khi tải, driver lỗi) **không** rơi
+  sang CPU: helper báo lỗi đó. Đặt `MCTRANS_HELPER_CPU=1` để ép chạy CPU trên bất kỳ
+  máy nào.
+- Tô màu vẫn qua DirectML như trước, tức vẫn cần một GPU DX12; chưa thử trên máy không
+  có GPU.
+
+Đo trên một trang 1350×1920 (12 khối chữ), model đã nạp, cùng một máy:
+
+| | Dò chữ | Đọc chữ | Xoá chữ (LaMa) | Cả trang |
+|---|---|---|---|---|
+| RTX 4090 | 0,1–0,3 s | 0,6 s | 0,1 s | ~1 s |
+| CPU, 32 luồng | 7,2 s | 2,4 s | 2,6 s | ~12 s |
+| CPU, giới hạn 4 luồng (`OMP_NUM_THREADS=4`) | 16 s | 4 s | 4,5 s | ~25 s |
+
+Phần nặng trên CPU là dò chữ, không phải xoá chữ: LaMa chỉ chạy trên cửa sổ quanh
+từng khối, và khối trên nền phẳng được tô màu giấy chứ không qua model. Số 4 luồng là
+4 luồng của một CPU máy bàn đời mới; laptop cũ sẽ chậm hơn.
+
+Kết quả dò có thể khác bản GPU ở những khối model ít tin: CPU tính bằng số thực 32 bit
+(như card Turing), còn card từ RTX 30xx tính bằng BF16. Trên trang thử, một khối chữ
+tự do (độ tin 0,35) ra thành ba dòng riêng trên CPU và một khối trên RTX 4090; chín
+khối còn lại giống nhau.
+
+Đường tự rơi sang CPU (máy thật không có GPU) chưa chạy thử được: máy build có GPU,
+nên mới thử bằng `MCTRANS_HELPER_CPU=1` và bằng test của `cpu::falls_back`.
 
 **Cập nhật từ 0.1.x**: nút Update trên trang cài đặt của helper cũ thay file exe bằng bản
 này rồi chạy lại. Cài đặt cũ (`config.toml`) không được đọc. Thư mục dữ liệu của bản cũ
