@@ -129,10 +129,59 @@ Trường thêm của `/ocr-page` so với helper cũ: `ocr` (`hayai` | `manga-o
 `engine`, `inpainter`, `cleanup` (mỗi tầng xoá bao nhiêu khối) và `kind` (`text` | `sfx`)
 trên từng box. `GET /models` liệt kê các model chọn được, kể cả model dịch.
 
+**Ngưỡng dò chữ** (`textThreshold`, 0.05–0.9, mặc định 0.25 — mức model dò khuyến nghị):
+điểm thấp nhất để một khối chữ được giữ. `/ocr-page`, `/detect`, `/inpaint` và
+`/inpaint-region` nhận trường này; không gửi thì lấy trong `config.json` (ô "Ngưỡng dò
+chữ" trên trang cài đặt, rồi "Đặt các lựa chọn làm mặc định" — MC-Trans không gửi nên
+dùng giá trị đã lưu). Hạ xuống 0.10–0.15 thì bắt thêm chữ nhỏ và chú thích viết tay; đo
+trên một trang mẫu: 12 khối ở 0.25, 15 ở 0.15, 18 ở 0.10, trong 6 khối thêm có 4 là tên
+nhân vật viết nhỏ và 2 là nhầm (một ngôi sao, một nét vẽ). Ngưỡng của tiếng động, bong
+bóng và khung không đổi.
+
 `POST /colorize` (`file`[, `size`, `denoise`]) → `{ colorizedImage }`, như helper 0.1.x:
 `size` là cạnh ngắn của ảnh đưa vào model (384–1536, mặc định 768), `denoise=true` chạy
 FFDNet trước. Model bị bỏ khỏi VRAM sau 90 giây không dùng. `GET /update-check`,
 `POST /update`, `POST /restart` là của trang cài đặt.
+
+**Tô màu bằng model sinh ảnh.** `/colorize` nhận thêm `engine`; mỗi giá trị là một bộ model
+cố định (`src/engines.rs`), yêu cầu không gửi được đường dẫn file nào:
+
+| `engine` | Bậc | Model | Tải về | Cần khoảng |
+| --- | --- | --- | --- | --- |
+| `panelpainter-aio` | mạnh | Qwen-Image-Edit Rapid AIO v17 + LoRA PanelPainter v3 | 37,1 GB | 30 GB VRAM, 48 GB RAM |
+| `panelpainter` | vừa | Qwen-Image-Edit 2511 Q3_K_M + LoRA PanelPainter v3 + LoRA Lightning 4 bước | 19,4 GB | 20 GB VRAM, 24 GB RAM |
+| `qwen-image` | nhẹ | Qwen-Image 2.1 Turbo (cùng model với xoá chữ) | 11,1 GB | 7,5 GB VRAM, 12 GB RAM |
+| `manga-v2` | cơ bản | manga-colorization-v2, mặc định, như trên | 0,2 GB | mọi máy |
+
+(`qwen-image-uncensored` cũng nhận, không nằm trong danh sách.) Ba bộ trên tải file từ
+Hugging Face ở lần dùng đầu, vào `store` như mọi model khác; mỗi file ghim theo commit
+(`src/panel.rs`). `GET /models` trả thêm `colorize`: `{ engines: [{ id, label, tier,
+generative, bytes, missingBytes, minVram, minRam, fits }], recommended, vram, ram }` —
+`recommended` là bộ mạnh nhất mà máy đạt cả hai ngưỡng, chế độ CPU thì luôn là `manga-v2`.
+Chỉ `panelpainter` có số đo (bảng dưới; lúc vẽ nó giữ khoảng 16–17,5 GB VRAM và 18 GB RAM
+riêng, chưa kể file model ánh xạ vào bộ nhớ); các ngưỡng còn lại là ước lượng từ cỡ file. `GET /health` trả `download: { name, completed, total }` khi đang tải, để giao diện
+báo tiến trình trong lúc một yêu cầu `/colorize` còn chờ.
+
+Các trường khác của model sinh ảnh: `reference` (ảnh màu làm mẫu), `prompt`, `seed`, và
+`merge`: `text` (mặc định — giữ ảnh model vẽ, lấy lại chữ từ trang gốc vì model vẽ lại chữ
+sai dấu), `detail`, `none`. Hai bộ PanelPainter chạy theo đúng workflow ComfyUI của LoRA đó
+(4 bước Euler, cfg 1, shift 3, cạnh dài 1536, seed 1000). Không chạy ở chế độ CPU.
+
+Đo trên RTX 4090 (24 GB) đang bị các ứng dụng khác giữ 3–4 GB VRAM, máy 64 GB RAM, trang
+900×1277:
+
+| `engine` | Một trang | Có ảnh mẫu | Ghi chú |
+| --- | --- | --- | --- |
+| `panelpainter` | 18–20 giây | 27 giây | ổn định, không tràn VRAM |
+| `panelpainter-aio` | 74–92 giây | — | 28 GB trọng số không vừa 24 GB VRAM: phải đẩy qua lại với RAM. ComfyUI chạy cùng file trong 17 giây nhờ cách nạp theo từng lớp mà sd.cpp chưa có |
+| 2511 Q4_K_M (đã bỏ) | 24–47 giây | 63–128 giây | tràn sang bộ nhớ dùng chung từ lần chạy thứ hai |
+| `manga-v2` | 0,2–1,9 giây | — | |
+
+Ảnh mẫu phải là MỘT nhân vật hay bảng màu, không phải cả trang truyện (model vẽ luôn các
+khung của trang mẫu vào trang đang tô). `vendor/koharu-diffusion` là bản sao crate của
+koharu ở đúng commit đang ghim, thêm các tuỳ chọn sd.cpp mà nó chưa mở ra (`model_path`,
+`model_args`, `params_backend`, `max_vram`, `lora_apply_mode`); các dòng thêm có ghi
+"MC-Trans".
 
 Box của chữ nằm trong bong bóng (`/ocr-page`, `/detect`) còn có `room` và `balloon`, cùng
 kiểu toạ độ với box: chỗ đặt bản dịch. App Koharu không đặt bản dịch vào khung chữ gốc mà

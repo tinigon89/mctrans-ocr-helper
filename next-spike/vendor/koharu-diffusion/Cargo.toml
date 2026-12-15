@@ -1,0 +1,17 @@
+# Bản chép của crates/koharu-diffusion ở commit koharu mà helper ghim, thêm ba thứ
+# stable-diffusion.cpp có mà koharu chưa đưa ra (tìm "MC-Trans" trong src/):
+# `model_path` (checkpoint gộp), `model_args`, và model khử nhiễu không bắt buộc.
+# Đổi commit koharu thì chép lại và áp lại ba chỗ đó.
+[package]
+name = "koharu-diffusion"
+version = "0.122.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+image = { version = "0.25.10" }
+koharu-diffusion-sys = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
+koharu-runtime = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
+thiserror = "2"
+tracing = "0.1"

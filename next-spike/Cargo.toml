@@ -6,7 +6,7 @@
 # file zip khi tự cập nhật (xem src/update.rs): đừng đổi.
 [package]
 name = "mctrans-ocr-helper"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 publish = false
 
@@ -26,6 +26,8 @@ schemars = "1.2.3"
 # Chế độ CPU (src/cpu.rs): helper tự tải và nạp libtorch bản CPU, việc mà
 # koharu-runtime chỉ làm cho GPU. Binding của libtorch — cùng commit; còn lại là
 # cùng phiên bản koharu dùng.
+# Bản chép trong vendor/ (xem Cargo.toml của nó): tô màu bằng Qwen-Image-Edit + LoRA.
+koharu-diffusion = { path = "vendor/koharu-diffusion" }
 koharu-torch-sys = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
 libloading = "0.9"
 tar = "0.4"
@@ -33,6 +35,8 @@ flate2 = "1"
 dirs = "7"
 # Nghe luồng `koharu_runtime::transfers()` để in tiến trình tải (src/progress.rs).
 futures = "0.3"
+# Tổng RAM của máy, để gợi ý model tô màu (src/engines.rs). Cùng bản koharu kéo về.
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 
 # Tô màu (manga-colorization-v2) bằng ONNX Runtime bản DirectML, nạp lúc chạy.
 # Cùng phiên bản với helper 0.1.x: onnxruntime.dll tải về là bản 1.22.x.
@@ -68,6 +72,11 @@ rig-core = { version = "=0.48.0-rc.1", default-features = false, features = ["te
 # [patch] của workspace koharu KHÔNG áp dụng khi dùng nó làm git dependency, nên
 # phải chép lại cái koharu-ml cần: imageproc 0.27 kèm bản vá panic của
 # connected_components trên mặt nạ glyph 1×1.
+# koharu-ml phải dùng CÙNG bản koharu-diffusion với helper (một callback log, một
+# thư viện): thay crate của koharu bằng bản chép có thêm `model_path` / `model_args`.
+[patch."https://github.com/koharu-rs/koharu"]
+koharu-diffusion = { path = "vendor/koharu-diffusion" }
+
 [patch.crates-io]
 imageproc = { git = "https://github.com/mayocream/imageproc", rev = "8c64b41c0c715449b250d6c4e06516fe8310a7fa" }
 

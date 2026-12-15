@@ -84,6 +84,42 @@ impl Pace {
     }
 }
 
+/// Lượt tải đang chạy: tên file, số byte đã về, tổng (0 khi chưa biết).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Download {
+    pub name: String,
+    pub completed: u64,
+    pub total: u64,
+}
+
+/// Lượt tải của koharu đang chạy, cho `/health`: trang web hỏi nó trong lúc chờ một
+/// request tải model về (tô màu lần đầu là 19 GB) để người dùng thấy nó đang tới đâu.
+static CURRENT: std::sync::Mutex<Option<(u64, Download)>> = std::sync::Mutex::new(None);
+
+pub fn current() -> Option<Download> {
+    CURRENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, download)| download.clone())
+}
+
+/// Ghi `transfer` vào `slot`: đang chạy thì nó là lượt hiện tại; xong hay hỏng thì
+/// bỏ, nếu nó đúng là lượt đang ghi.
+fn note(slot: &mut Option<(u64, Download)>, transfer: &Transfer) {
+    match transfer.state {
+        State::Running => {
+            let download = Download {
+                name: transfer.name.clone(),
+                completed: transfer.completed,
+                total: transfer.total,
+            };
+            *slot = Some((transfer.id, download));
+        }
+        _ => {
+            if slot.as_ref().is_some_and(|(id, _)| *id == transfer.id) {
+                *slot = None;
+            }
+        }
+    }
+}
+
 /// Nghe mọi lượt tải của koharu từ lúc gọi, và in tiến trình ra log. Gọi một lần,
 /// trước khi bắt đầu tải thứ gì.
 pub fn watch() {
@@ -91,6 +127,7 @@ pub fn watch() {
     tokio::spawn(async move {
         let mut pace = Pace::default();
         while let Some(transfer) = transfers.next().await {
+            note(&mut CURRENT.lock().unwrap_or_else(|e| e.into_inner()), &transfer);
             if let Some(line) = pace.line(&transfer, Instant::now()) {
                 match transfer.state {
                     State::Failed(_) => tracing::warn!("{line}"),
@@ -211,6 +248,21 @@ mod tests {
             pace.line(&failed, Instant::now()).as_deref(),
             Some("tải torch.tar.gz bị lỗi: mất mạng")
         );
+    }
+
+    #[test]
+    fn the_current_download_is_the_one_running_and_goes_when_it_ends() {
+        let mut slot = None;
+        note(&mut slot, &transfer(1, 10 * MB, 100 * MB, State::Running));
+        assert_eq!(slot.as_ref().map(|(_, download)| download.completed), Some(10 * MB));
+        // Một lượt khác kết thúc không xoá lượt đang chạy.
+        note(&mut slot, &transfer(2, 5 * MB, 5 * MB, State::Finished));
+        assert!(slot.is_some());
+        note(&mut slot, &transfer(1, 100 * MB, 100 * MB, State::Finished));
+        assert!(slot.is_none());
+        note(&mut slot, &transfer(3, 1, 0, State::Running));
+        note(&mut slot, &transfer(3, 1, 0, State::Failed("mất mạng".into())));
+        assert!(slot.is_none());
     }
 
     #[test]

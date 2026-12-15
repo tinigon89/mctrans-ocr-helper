@@ -85,6 +85,8 @@
   <label title="Như Koharu: giấy trơn và dải chuyển màu được tô thẳng, không qua model. Tắt thì khối nào cũng qua model.">
     <input type="checkbox" id="flat" checked> Tô phẳng giấy trơn</label>
   <label>Nới mặt nạ <input type="number" id="grow" min="0" max="30" value="3"> px</label>
+  <label title="Điểm thấp nhất để một khối chữ được giữ. Hạ xuống (0.10–0.15) thì bắt thêm chữ nhỏ, chữ viết tay, và cũng thêm khối nhầm. Mặc định 0.25.">
+    Ngưỡng dò chữ <input type="number" id="textThreshold" min="0.05" max="0.9" step="0.05" value="0.25"></label>
   <label><input type="checkbox" id="skipSfx"> Bỏ tiếng động</label>
   <label title="Một helper khác đang chạy ở cổng khác (đặt MCTRANS_HELPER_BIND khi chạy nó), ví dụ bản 0.1.x">
     <input type="checkbox" id="compare"> So với helper ở
@@ -185,6 +187,12 @@ $('file').onchange = () => {
   pageUrl = file ? URL.createObjectURL(file) : null
 }
 
+// Ngưỡng dò chữ trong khoảng server nhận; ô trống hoặc sai thì về 0.25.
+function threshold() {
+  const value = Number($('textThreshold').value)
+  return value >= 0.05 && value <= 0.9 ? value : 0.25
+}
+
 $('setDefault').onclick = async () => {
   await fetch('/config', {
     method: 'POST',
@@ -195,6 +203,7 @@ $('setDefault').onclick = async () => {
       prompt: $('prompt').value,
       flat: $('flat').checked,
       grow: Number($('grow').value) || 0,
+      textThreshold: threshold(),
       translator: $('translator').value,
       target: $('target').value.trim() || 'vi',
       instructions: $('instructions').value,
@@ -361,6 +370,7 @@ $('run').onclick = async () => {
   const extra = {
     ocr: $('ocr').value,
     grow: $('grow').value,
+    textThreshold: String(threshold()),
     inpainter: $('inpainter').value,
     flat: String($('flat').checked),
   }
@@ -384,6 +394,7 @@ async function start() {
     $('prompt').value = config.prompt
     $('flat').checked = config.flat
     $('grow').value = config.grow
+    $('textThreshold').value = config.textThreshold
     $('translator').value = config.translator
     $('target').value = config.target
     $('instructions').value = config.instructions

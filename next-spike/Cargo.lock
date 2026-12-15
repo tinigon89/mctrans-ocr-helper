@@ -3020,7 +3020,6 @@ dependencies = [
 [[package]]
 name = "koharu-diffusion"
 version = "0.122.0"
-source = "git+https://github.com/koharu-rs/koharu?rev=54e39658fe78c05c4dd4c1b1b1cc301764be692c#54e39658fe78c05c4dd4c1b1b1cc301764be692c"
 dependencies = [
  "image",
  "koharu-diffusion-sys",
@@ -3447,7 +3446,7 @@ dependencies = [
 
 [[package]]
 name = "mctrans-ocr-helper"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3457,6 +3456,7 @@ dependencies = [
  "futures",
  "image",
  "imageproc",
+ "koharu-diffusion",
  "koharu-llm",
  "koharu-ml",
  "koharu-runtime",
@@ -3470,6 +3470,7 @@ dependencies = [
  "self_update",
  "serde",
  "serde_json",
+ "sysinfo",
  "tar",
  "tokio",
  "tower-http",

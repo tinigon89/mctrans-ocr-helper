@@ -7,15 +7,18 @@
 //! Cùng định dạng trả về với helper 0.1.x:
 //!   GET  /                -> trang cài đặt + thử (chọn model, chạy thử một trang)
 //!   GET  /health          -> { ok, name, version, device, … }
-//!   GET  /config, POST /config -> { ocr, inpainter, prompt, flat, grow } (lưu vào config.json)
+//!   GET  /config, POST /config -> { ocr, inpainter, prompt, flat, grow, textThreshold, … } (lưu vào config.json)
 //!   GET  /models          -> các model chọn được, như trang Settings của app Koharu
-//!   POST /ocr-page        (file[, inpaint, direction, skipSfx, ocr, inpainter, prompt, flat, grow]) -> { boxes, cleanedImage? }
-//!   POST /detect          (file[, direction, skipSfx])                    -> { boxes, mask }
+//!       kèm `colorize`: các bộ model tô màu, bộ nào máy này chạy nổi, còn thiếu bao nhiêu byte
+//!   POST /ocr-page        (file[, inpaint, direction, skipSfx, ocr, inpainter, prompt, flat, grow, textThreshold]) -> { boxes, cleanedImage? }
+//!   POST /detect          (file[, direction, skipSfx, textThreshold])     -> { boxes, mask }
 //!       box của chữ trong bong bóng có thêm `room` + `balloon`: chỗ đặt bản dịch (`room.rs`)
 //!   POST /ocr             (file, boxes[, ocr])                            -> { boxes }
-//!   POST /inpaint         (file[, inpainter, prompt, grow])               -> { cleanedImage }
+//!   POST /inpaint         (file[, inpainter, prompt, grow, textThreshold]) -> { cleanedImage }
 //!   POST /inpaint-region  (file, boxes[, inpainter, prompt, grow])        -> { cleanedImage }
 //!   POST /colorize        (file[, size, denoise])                         -> { colorizedImage }
+//!       `engine` chọn bộ model: manga-v2 (mặc định) | qwen-image | panelpainter | panelpainter-aio
+//!       (`engines.rs`); ba bộ sau là model sinh ảnh, nhận thêm reference, prompt, seed, merge
 //!   POST /translate       (texts[, target, history, …])                   -> { translations }
 //!   GET  /update-check, POST /update, POST /restart — xem `update.rs`
 //!
@@ -33,7 +36,10 @@
 mod cleanup;
 mod colorize;
 mod cpu;
+mod engines;
+mod panel;
 mod progress;
+mod recolor;
 mod room;
 mod translate;
 mod update;
@@ -215,6 +221,39 @@ impl Inpainter {
         }
     }
 
+    /// Ảnh model sinh ra theo `prompt` từ các ảnh điều kiện `images` (ảnh cần sửa đứng
+    /// cuối: tỉ lệ khung của ảnh sinh theo nó), trong lưới `side` pixel một cạnh.
+    /// Chỉ model sửa ảnh theo lời nhắc nhận nhiều ảnh điều kiện mới làm được.
+    fn edit(&self, prompt: &str, images: &[DynamicImage], side: u32) -> anyhow::Result<RgbImage> {
+        match self {
+            Self::QwenImage(model) => {
+                let options = qwen_image::Options {
+                    output_resolution: side,
+                    ..qwen_image::Options::default()
+                };
+                let edited = model
+                    .generate(prompt, images, &options)?
+                    .into_iter()
+                    .next()
+                    .context("Qwen-Image 2.1 Turbo không trả về ảnh nào")?;
+                Ok(DynamicImage::ImageRgba8(edited).into_rgb8())
+            }
+            Self::QwenImageUncensored(model) => {
+                let options = qwen_image_uncensored::Options {
+                    output_resolution: side,
+                    ..qwen_image_uncensored::Options::default()
+                };
+                let edited = model
+                    .generate(prompt, images, &options)?
+                    .into_iter()
+                    .next()
+                    .context("Qwen-Image 2.1 Uncensored không trả về ảnh nào")?;
+                Ok(DynamicImage::ImageRgba8(edited).into_rgb8())
+            }
+            other => anyhow::bail!("{} không tô màu được", other.kind().label()),
+        }
+    }
+
     /// `image` vẽ lại ở chỗ `mask` bật. Model sinh ảnh tự tìm chữ theo `prompt`,
     /// không nhận mặt nạ, và vẽ trên lưới riêng của nó (tối đa một megapixel).
     fn redraw(&self, image: &RgbImage, mask: &GrayImage, prompt: &str) -> anyhow::Result<RgbImage> {
@@ -277,10 +316,18 @@ struct Models {
     /// Tô màu (ONNX Runtime + DirectML), nạp ở lần gọi /colorize đầu tiên.
     colorizer: Option<ort::session::Session>,
     denoiser: Option<ort::session::Session>,
+    /// Tô màu bằng Qwen-Image-Edit + LoRA PanelPainter (`panel.rs`). Chiếm gần hết
+    /// VRAM như model xoá chữ sinh ảnh, nên không nằm cùng lúc với nó hay model dịch.
+    painter: Option<panel::Painter>,
 }
 
 /// Lời nhắc mặc định cho model sinh ảnh — của app Koharu.
 const PROMPT: &str = "Remove all the text, including dialogue, sound effects, and handwritten notes.\nLeave speech bubbles empty and keep everything else exactly the same.";
+
+/// Ngưỡng dò chữ mặc định — mức model dò khuyến nghị (config.json của nó).
+const TEXT_THRESHOLD: f32 = 0.25;
+/// Khoảng ngưỡng nhận được. Dưới 0.05 thì gần như mọi vệt mực đều thành "chữ".
+const TEXT_THRESHOLD_RANGE: std::ops::RangeInclusive<f32> = 0.05..=0.9;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -298,6 +345,9 @@ struct Settings {
     /// Mặt nạ xoá chữ nới ra bao nhiêu pixel quanh nét chữ. 3 là mặc định
     /// của koharu.
     grow: u8,
+    /// Điểm thấp nhất để một khối CHỮ được giữ (0.05–0.9). Hạ xuống thì bắt
+    /// thêm chữ nhỏ, chữ viết tay, và cũng thêm khối nhầm.
+    text_threshold: f32,
     /// Model dịch, `koharu/<id>` như trong app Koharu.
     translator: String,
     /// Ngôn ngữ đích khi request không gửi `target` (thẻ như `vi`, `zh-TW`).
@@ -320,6 +370,7 @@ impl Default for Settings {
             prompt: PROMPT.into(),
             flat: true,
             grow: 3,
+            text_threshold: TEXT_THRESHOLD,
             translator: translate::DEFAULT.into(),
             target: "vi".into(),
             instructions: String::new(),
@@ -348,6 +399,9 @@ impl Settings {
         }
         if translate::reasoning(&self.reasoning).is_err() {
             self.reasoning = default.reasoning;
+        }
+        if !TEXT_THRESHOLD_RANGE.contains(&self.text_threshold) {
+            self.text_threshold = default.text_threshold;
         }
         self
     }
@@ -552,6 +606,7 @@ async fn run() -> anyhow::Result<()> {
             translator: None,
             colorizer: None,
             denoiser: None,
+            painter: None,
         })),
         settings: Arc::new(Mutex::new(Settings::load(&config_path()))),
         runtime: tokio::runtime::Handle::current(),
@@ -725,8 +780,10 @@ fn detect(
     skip_sfx: bool,
     direction: &str,
     measure: bool,
+    text_threshold: f32,
 ) -> anyhow::Result<Vec<Found>> {
     let options = Options {
+        text: Some(text_threshold),
         // Model giữ điểm cao hơn ngưỡng, và không điểm nào cao hơn 1.
         onomatopoeia: skip_sfx.then_some(1.0),
         ..Options::default()
@@ -1019,6 +1076,73 @@ fn page_mask(width: u32, height: u32, blocks: &[cleanup::Block]) -> GrayImage {
     mask
 }
 
+/// Chữ của trang cho bước tô màu lấy lại từ trang gốc (`recolor::restore`): mặt nạ
+/// nét chữ (nới 3 pixel) của chữ nằm ngay trên tranh, khung `[x, y, rộng, cao]` của
+/// từng khối chữ trong bong bóng, và khung (nới gần một dòng chữ) của từng khối chữ
+/// trên tranh — nơi tìm dòng chữ model vẽ lại lệch.
+type TextRegions = (GrayImage, Vec<[u32; 4]>, Vec<[u32; 4]>);
+
+fn text_regions(width: u32, height: u32, found: Vec<Found>) -> TextRegions {
+    let (inside, free): (Vec<Found>, Vec<Found>) =
+        found.into_iter().partition(|item| item.balloon.is_some());
+    let (blocks, _) = cleanup_blocks(width, height, &free, 3, None);
+    let around = free
+        .iter()
+        .filter_map(|item| {
+            let [x0, y0, x1, y1] = item.bbox;
+            let margin = (0.4 * (x1 - x0).min(y1 - y0)).clamp(6.0, 24.0);
+            cleanup::Rect::covering([x0 - margin, y0 - margin, x1 + margin, y1 + margin], width, height)
+        })
+        .map(|rect| [rect.x as u32, rect.y as u32, rect.width, rect.height])
+        .collect();
+    let frames = inside
+        .iter()
+        .filter_map(|item| {
+            // Model vẽ lại chữ lệch vài pixel: dấu của nó thò ra ngoài khung sát
+            // nét chữ. Nới khung ra, nhưng không ra khỏi bong bóng.
+            let [x0, y0, x1, y1] = item.bbox;
+            let margin = (0.15 * (x1 - x0).min(y1 - y0)).clamp(4.0, 14.0);
+            let mut bbox = [x0 - margin, y0 - margin, x1 + margin, y1 + margin];
+            if let Some(balloon) = &item.balloon {
+                let limit = kurbo::Shape::bounding_box(balloon);
+                bbox = [
+                    bbox[0].max(limit.x0 as f32 + 2.0),
+                    bbox[1].max(limit.y0 as f32 + 2.0),
+                    bbox[2].min(limit.x1 as f32 - 2.0),
+                    bbox[3].min(limit.y1 as f32 - 2.0),
+                ];
+            }
+            cleanup::Rect::covering(bbox, width, height)
+        })
+        .map(|rect| [rect.x as u32, rect.y as u32, rect.width, rect.height])
+        .collect();
+    (page_mask(width, height, &blocks), frames, around)
+}
+
+/// Mảnh trang đã tô màu, ở cỡ của `tile`: ảnh `generated` model vẽ, ghép với mảnh
+/// gốc theo `merge` (`text` | `detail` | `none` — xem `colorize_handler`).
+fn colored_tile(
+    models: &Models,
+    tile: &DynamicImage,
+    generated: &RgbImage,
+    merge: &str,
+    text_threshold: f32,
+) -> anyhow::Result<RgbImage> {
+    let (width, height) = (tile.width(), tile.height());
+    let original = tile.to_rgb8();
+    Ok(match merge {
+        "detail" => recolor::merge(&original, generated),
+        "none" => imageops::resize(generated, width, height, imageops::FilterType::CatmullRom),
+        _ => {
+            // Tiếng động là nét vẽ, để model tô; chỉ lấy lại chữ.
+            let mut found = detect(models, tile, false, "auto", false, text_threshold)?;
+            found.retain(|found| !found.sfx);
+            let (text, balloons, free) = text_regions(width, height, found);
+            recolor::restore(&original, generated, &text, &balloons, &free)
+        }
+    })
+}
+
 /// Model xoá chữ `kind`, nạp nếu chưa có; model khác đang nạp thì bỏ đi trước.
 fn inpainter<'m>(
     models: &'m mut Models,
@@ -1030,6 +1154,9 @@ fn inpainter<'m>(
         models.inpainter = None;
         if kind.generative() && models.translator.take().is_some() {
             tracing::info!("bỏ model dịch để lấy chỗ cho {}", kind.label());
+        }
+        if kind.generative() && models.painter.take().is_some() {
+            tracing::info!("bỏ model tô màu PanelPainter để lấy chỗ cho {}", kind.label());
         }
         let started = Instant::now();
         tracing::info!("nạp {} (lần đầu gồm cả tải về)…", kind.label());
@@ -1063,6 +1190,9 @@ fn translator(
     if models.inpainter.as_ref().is_some_and(|it| it.kind().generative()) {
         tracing::info!("bỏ model xoá chữ sinh ảnh để lấy chỗ cho model dịch");
         models.inpainter = None;
+    }
+    if models.painter.take().is_some() {
+        tracing::info!("bỏ model tô màu PanelPainter để lấy chỗ cho model dịch");
     }
     let started = Instant::now();
     tracing::info!("nạp model dịch {reference} (lần đầu gồm cả tải về)…");
@@ -1270,6 +1400,7 @@ struct Form {
     prompt: Option<String>,
     flat: Option<bool>,
     grow: Option<u8>,
+    text_threshold: Option<f32>,
     boxes: Option<String>,
     // /translate
     texts: Option<String>,
@@ -1308,6 +1439,9 @@ async fn read_form(mut form: Multipart) -> Result<Form, AppError> {
             Some("prompt") => out.prompt = Some(field.text().await.map_err(AppError::bad)?),
             Some("flat") => out.flat = Some(truthy(&field.text().await.map_err(AppError::bad)?)),
             Some("grow") => out.grow = field.text().await.map_err(AppError::bad)?.trim().parse().ok(),
+            Some("textThreshold") => {
+                out.text_threshold = field.text().await.map_err(AppError::bad)?.trim().parse().ok()
+            }
             Some("boxes") => out.boxes = Some(field.text().await.map_err(AppError::bad)?),
             Some("texts") => out.texts = Some(field.text().await.map_err(AppError::bad)?),
             Some("history") => out.history = Some(field.text().await.map_err(AppError::bad)?),
@@ -1330,6 +1464,16 @@ impl Form {
         self.image
             .take()
             .ok_or_else(|| AppError::bad("thiếu trường 'file'"))
+    }
+
+    /// Ngưỡng dò chữ: của request (`textThreshold`), không có thì của cấu hình.
+    fn text_threshold(&self, settings: &Settings) -> Result<f32, AppError> {
+        let threshold = self.text_threshold.unwrap_or(settings.text_threshold);
+        if TEXT_THRESHOLD_RANGE.contains(&threshold) {
+            Ok(threshold)
+        } else {
+            Err(AppError::bad("textThreshold phải từ 0.05 tới 0.9"))
+        }
     }
 
     fn ocr_kind(&self, settings: &Settings) -> Result<OcrKind, AppError> {
@@ -1406,6 +1550,7 @@ async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
             models.manga.is_some().then_some("manga-ocr-ar"),
             models.baberu.is_some().then_some("baberu"),
             models.inpainter.as_ref().map(|model| model.kind().name()),
+            models.painter.as_ref().map(|model| model.preset().name()),
             models.translator.as_ref().map(|model| model.reference.as_str()),
         ]
         .into_iter()
@@ -1433,6 +1578,10 @@ async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
         "target": settings.target,
         "loaded": loaded,
         "vram": memory.map(|m| serde_json::json!({ "free": m.free, "total": m.total })),
+        // File đang tải về (model lần đầu dùng), để trang web báo tiến trình.
+        "download": progress::current().map(|d| serde_json::json!({
+            "name": d.name, "completed": d.completed, "total": d.total,
+        })),
     }))
 }
 
@@ -1457,6 +1606,9 @@ async fn post_config(
         return Err(AppError::bad(format!("ngôn ngữ đích '{}' không có", new.target)));
     }
     translate::reasoning(&new.reasoning).map_err(AppError::bad)?;
+    if !TEXT_THRESHOLD_RANGE.contains(&new.text_threshold) {
+        return Err(AppError::bad("ngưỡng dò chữ phải từ 0.05 tới 0.9"));
+    }
     *s.settings.lock().unwrap_or_else(|e| e.into_inner()) = new.clone();
     // Không lưu được thì cấu hình vẫn có hiệu lực tới khi tắt; báo trong log.
     if let Err(error) = new.save(&config_path()) {
@@ -1467,12 +1619,51 @@ async fn post_config(
 
 /// GET /models — các model chọn được ở từng bước, như trang Settings của app
 /// Koharu, kèm lời nhắc mặc định.
-async fn models_handler() -> Json<serde_json::Value> {
+/// Máy đang chạy helper, cho việc gợi ý model tô màu. Blocking (đọc bộ nhớ card).
+fn machine(state: &AppState) -> engines::Machine {
+    let cpu = state.cpu();
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    engines::Machine {
+        cpu,
+        // Ở chế độ CPU llama.cpp không được nạp: không có gì để đọc.
+        vram: if cpu { 0 } else { state.device.memory().total },
+        ram: system.total_memory(),
+    }
+}
+
+/// Các model tô màu, mạnh trước, kèm cái hợp với máy này — `/models`.
+fn colorize_engines(machine: &engines::Machine) -> serde_json::Value {
+    let manga_v2_ready = [ORT_DLL_FILE, DIRECTML_DLL_FILE, COLORIZER_FILE]
+        .iter()
+        .all(|name| colorize_dir().join(name).is_file());
+    serde_json::json!({
+        "engines": engines::Engine::ALL.map(|engine| serde_json::json!({
+            "id": engine.name(),
+            "label": engine.label(),
+            "tier": engine.tier(),
+            "generative": engine.generative(),
+            "bytes": engine.bytes(),
+            "missingBytes": engine.missing_bytes(manga_v2_ready),
+            "minVram": engine.min_vram(),
+            "minRam": engine.min_ram(),
+            "fits": engine.fits(machine),
+        })),
+        "recommended": engines::recommended(machine).name(),
+        "vram": machine.vram,
+        "ram": machine.ram,
+    })
+}
+
+async fn models_handler(State(s): State<AppState>) -> Json<serde_json::Value> {
     // Danh sách model dịch nhìn vào kho trên đĩa (file nào đã tải).
     let translators =
         tokio::task::spawn_blocking(|| translate::listed(&ready_translators(&ready_path())))
             .await
             .unwrap_or_default();
+    let colorize = tokio::task::spawn_blocking(move || colorize_engines(&machine(&s)))
+        .await
+        .unwrap_or_default();
     let ocr = [
         (OcrKind::Hayai, "Hayai OCR", "Nhật / Trung / Hàn / Anh"),
         (OcrKind::MangaAr, "Manga OCR AR", "Nhật"),
@@ -1488,6 +1679,7 @@ async fn models_handler() -> Json<serde_json::Value> {
         "defaultPrompt": PROMPT,
         "translator": translators,
         "defaultTranslator": translate::DEFAULT,
+        "colorize": colorize,
     }))
 }
 
@@ -1504,13 +1696,14 @@ async fn ocr_page(
     let how = form.erase(&settings, s.cpu())?;
     let direction = form.direction.clone().unwrap_or_else(|| "auto".into());
     let skip_sfx = form.skip_sfx;
+    let threshold = form.text_threshold(&settings)?;
 
     on_gpu(&s, move |models, state| {
         let total = Instant::now();
         let (iw, ih) = (img.width() as f32, img.height() as f32);
 
         let started = Instant::now();
-        let found = detect(models, &img, skip_sfx, &direction, want_inpaint)?;
+        let found = detect(models, &img, skip_sfx, &direction, want_inpaint, threshold)?;
         let detect_ms = started.elapsed().as_millis() as u64;
 
         let started = Instant::now();
@@ -1557,14 +1750,16 @@ async fn detect_handler(
 ) -> Result<Json<DetectResponse>, AppError> {
     let mut form = read_form(form).await?;
     let img = form.image()?;
-    let grow = form.grow.unwrap_or(s.settings().grow);
+    let settings = s.settings();
+    let grow = form.grow.unwrap_or(settings.grow);
     let direction = form.direction.clone().unwrap_or_else(|| "auto".into());
     let skip_sfx = form.skip_sfx;
+    let threshold = form.text_threshold(&settings)?;
 
     on_gpu(&s, move |models, _| {
         let started = Instant::now();
         let (iw, ih) = (img.width() as f32, img.height() as f32);
-        let found = detect(models, &img, skip_sfx, &direction, true)?;
+        let found = detect(models, &img, skip_sfx, &direction, true, threshold)?;
         let (blocks, _) = cleanup_blocks(img.width(), img.height(), &found, grow, None);
         let mask = page_mask(img.width(), img.height(), &blocks);
         let detect_ms = started.elapsed().as_millis() as u64;
@@ -1646,8 +1841,10 @@ async fn inpaint_handler(
 ) -> Result<Json<InpaintResponse>, AppError> {
     let mut form = read_form(form).await?;
     let img = form.image()?;
-    let how = form.erase(&s.settings(), s.cpu())?;
-    clean(&s, img, how, None).await
+    let settings = s.settings();
+    let how = form.erase(&settings, s.cpu())?;
+    let threshold = form.text_threshold(&settings)?;
+    clean(&s, img, how, None, threshold).await
 }
 
 /// POST /inpaint-region — chỉ xoá chữ trong các box người dùng chọn.
@@ -1657,13 +1854,15 @@ async fn inpaint_region_handler(
 ) -> Result<Json<InpaintResponse>, AppError> {
     let mut form = read_form(form).await?;
     let img = form.image()?;
-    let how = form.erase(&s.settings(), s.cpu())?;
+    let settings = s.settings();
+    let how = form.erase(&settings, s.cpu())?;
+    let threshold = form.text_threshold(&settings)?;
     let boxes = form
         .pixel_boxes(img.width() as f32, img.height() as f32)?
         .into_iter()
         .map(|(_, bbox)| bbox)
         .collect();
-    clean(&s, img, how, Some(boxes)).await
+    clean(&s, img, how, Some(boxes), threshold).await
 }
 
 async fn clean(
@@ -1671,10 +1870,11 @@ async fn clean(
     img: DynamicImage,
     how: Erase,
     only: Option<Vec<[f32; 4]>>,
+    text_threshold: f32,
 ) -> Result<Json<InpaintResponse>, AppError> {
     on_gpu(state, move |models, state| {
         let total = Instant::now();
-        let found = detect(models, &img, false, "auto", true)?;
+        let found = detect(models, &img, false, "auto", true, text_threshold)?;
         let detect_ms = total.elapsed().as_millis() as u64;
         let started = Instant::now();
         let (cleaned, stats) = erase(models, state, &img, &found, &how, only.as_deref())?;
@@ -1979,23 +2179,154 @@ fn ensure_denoiser(models: &mut Models) -> anyhow::Result<()> {
 /// `size` = cạnh ngắn của ảnh đưa vào model (lớn hơn = nét hơn và chậm hơn; mặc
 /// định 768). `denoise=true` chạy FFDNet trước (sạch hơn với bản scan có tram).
 /// Dải webtoon dài được cắt thành mảnh (`smart_tiles`) rồi ghép lại.
+///
+/// THỬ NGHIỆM — `engine=qwen-image` (hoặc `qwen-image-uncensored`) tô bằng model sửa
+/// ảnh theo lời nhắc thay cho manga-colorization-v2 (xem recolor.rs):
+///   prompt     lời nhắc; vắng thì dùng lời nhắc mặc định
+///   reference  (file) ảnh mẫu màu — một trang đã tô, một ảnh nhân vật — đưa cho
+///              model trước trang cần tô, để màu nhân vật giống nhau giữa các trang
+///   size       cạnh của lưới model vẽ (512–1536, mặc định 1024)
+///   merge      "text" (mặc định: ảnh model vẽ, vùng chữ lấy lại từ trang gốc) |
+///              "detail" (màu của model, nét của trang gốc — hợp trang nét trơn, có
+///              quầng trên trang screentone) | "none" (ảnh model vẽ, chỉ phóng lên
+///              cỡ gốc)
 async fn colorize_handler(
     State(s): State<AppState>,
     mut form: Multipart,
 ) -> Result<Json<ColorizeResponse>, AppError> {
     let mut img_bytes: Option<Vec<u8>> = None;
+    let mut reference_bytes: Option<Vec<u8>> = None;
     let mut size: Option<u32> = None;
     let mut denoise = false;
+    let mut engine: Option<String> = None;
+    let mut prompt: Option<String> = None;
+    let mut merge = "text".to_owned();
+    let mut seed: Option<i64> = None;
     while let Some(field) = form.next_field().await.map_err(AppError::bad)? {
         match field.name() {
+            Some("seed") => seed = field.text().await.map_err(AppError::bad)?.trim().parse().ok(),
             Some("file") => img_bytes = Some(field.bytes().await.map_err(AppError::bad)?.to_vec()),
+            Some("reference") => {
+                reference_bytes = Some(field.bytes().await.map_err(AppError::bad)?.to_vec())
+            }
             Some("size") => size = field.text().await.map_err(AppError::bad)?.trim().parse().ok(),
             Some("denoise") => denoise = field.text().await.map_err(AppError::bad)?.trim() == "true",
+            Some("engine") => engine = Some(field.text().await.map_err(AppError::bad)?.trim().to_owned()),
+            Some("prompt") => {
+                let text = field.text().await.map_err(AppError::bad)?;
+                prompt = (!text.trim().is_empty()).then_some(text);
+            }
+            Some("merge") => merge = field.text().await.map_err(AppError::bad)?.trim().to_owned(),
             _ => {}
         }
     }
     let bytes = img_bytes.ok_or_else(|| AppError::bad("thiếu trường 'file'"))?;
     let img = image::load_from_memory(&bytes).map_err(AppError::bad)?;
+    if !matches!(merge.as_str(), "text" | "detail" | "none") {
+        return Err(AppError::bad(format!("merge '{merge}' không có (text | detail | none)")));
+    }
+
+    if let Some(preset) = engine.as_deref().and_then(panel::Preset::parse) {
+        if s.cpu() {
+            return Err(AppError::bad("helper đang chạy bằng CPU: tô màu bằng model sinh ảnh cần GPU"));
+        }
+        let reference = reference_bytes
+            .map(|bytes| image::load_from_memory(&bytes).map_err(AppError::bad))
+            .transpose()?
+            .map(|image| image.to_rgb8());
+        let prompt = prompt.unwrap_or_else(|| {
+            if reference.is_some() { panel::PROMPT_WITH_REFERENCE } else { panel::PROMPT }.to_owned()
+        });
+        let side = size.unwrap_or(panel::SIDE).clamp(512, 2048);
+        let seed = seed.unwrap_or(panel::SEED);
+        let threshold = s.settings().text_threshold;
+        return on_gpu(&s, move |models, state| {
+            let started = Instant::now();
+            if models.painter.as_ref().map(panel::Painter::preset) != Some(preset) {
+                // Trả VRAM của bộ đang nạp và của các model lớn khác trước.
+                models.painter = None;
+                if models.inpainter.as_ref().is_some_and(|it| it.kind().generative()) {
+                    models.inpainter = None;
+                }
+                models.translator = None;
+                tracing::info!("nạp {} (lần đầu gồm cả tải về)…", preset.label());
+                let painter = state.runtime.block_on(panel::Painter::load(preset, state.device))?;
+                models.painter = Some(painter);
+                tracing::info!("{} đã nạp sau {:.1}s", preset.label(), started.elapsed().as_secs_f32());
+            }
+            let (w, h) = (img.width(), img.height());
+            let mut out = RgbImage::new(w, h);
+            let tiles = smart_tiles(&img);
+            for &(y0, y1) in &tiles {
+                let tile = img.crop_imm(0, y0, w, y1 - y0);
+                // Model chỉ được thấy đen trắng, như lúc nó được huấn luyện.
+                let page = DynamicImage::ImageLuma8(tile.to_luma8()).to_rgb8();
+                let painter = models.painter.as_ref().context("model tô màu chưa nạp")?;
+                let generated = painter.paint(&prompt, &page, reference.as_ref(), side, seed)?;
+                let colored = colored_tile(models, &tile, &generated, &merge, threshold)?;
+                imageops::overlay(&mut out, &colored, 0, y0 as i64);
+            }
+            tracing::info!(
+                "tô màu bằng {}: {w}×{h}, {} mảnh, cạnh dài {side}, seed {seed}, {:.1}s",
+                preset.name(),
+                tiles.len(),
+                started.elapsed().as_secs_f32()
+            );
+            Ok(ColorizeResponse {
+                colorized_image: to_data_url_png(&DynamicImage::ImageRgb8(out))?,
+            })
+        })
+        .await
+        .map(Json);
+    }
+
+    if let Some(name) = engine.as_deref().filter(|name| *name != "manga-v2") {
+        let kind = InpaintKind::parse(name)
+            .filter(|kind| matches!(kind, InpaintKind::QwenImage | InpaintKind::QwenImageUncensored))
+            .ok_or_else(|| AppError::bad(format!("'{name}' không tô màu được (manga-v2 | qwen-image | qwen-image-uncensored | panelpainter | panelpainter-aio)")))?;
+        if s.cpu() {
+            return Err(AppError::bad("helper đang chạy bằng CPU: tô màu bằng model sinh ảnh cần GPU"));
+        }
+        let reference = reference_bytes
+            .map(|bytes| image::load_from_memory(&bytes).map_err(AppError::bad))
+            .transpose()?;
+        let prompt = prompt.unwrap_or_else(|| {
+            if reference.is_some() { recolor::PROMPT_WITH_REFERENCE } else { recolor::PROMPT }.to_owned()
+        });
+        let side = size.unwrap_or(1024).clamp(512, 1536);
+        let threshold = s.settings().text_threshold;
+        return on_gpu(&s, move |models, state| {
+            let started = Instant::now();
+            let (w, h) = (img.width(), img.height());
+            let mut out = RgbImage::new(w, h);
+            let tiles = smart_tiles(&img);
+            for &(y0, y1) in &tiles {
+                let tile = img.crop_imm(0, y0, w, y1 - y0);
+                // Lưới không lớn hơn chính mảnh ảnh.
+                let area = (f64::from(w) * f64::from(y1 - y0)).sqrt();
+                let side = side.min(area.round() as u32);
+                let mut images: Vec<DynamicImage> = reference.iter().cloned().collect();
+                // Model chỉ được thấy đen trắng: trang còn sót chút màu (bản scan ngả
+                // vàng, trang đã có màu) thì nó giữ màu đó thay vì tô.
+                images.push(DynamicImage::ImageLuma8(tile.to_luma8()));
+                let model = inpainter(models, state, kind)?;
+                let generated = model.edit(&prompt, &images, side)?;
+                let colored = colored_tile(models, &tile, &generated, &merge, threshold)?;
+                imageops::overlay(&mut out, &colored, 0, y0 as i64);
+            }
+            tracing::info!(
+                "tô màu bằng {}: {w}×{h}, {} mảnh, lưới {side}, {:.1}s",
+                kind.label(),
+                tiles.len(),
+                started.elapsed().as_secs_f32()
+            );
+            Ok(ColorizeResponse {
+                colorized_image: to_data_url_png(&DynamicImage::ImageRgb8(out))?,
+            })
+        })
+        .await
+        .map(Json);
+    }
     // `fit32` trong colorize.rs làm tròn lên bội số của 32.
     let short = size.unwrap_or(768).clamp(384, 1536);
 
@@ -2198,6 +2529,7 @@ mod tests {
             prompt: "xoá hết chữ".into(),
             flat: false,
             grow: 5,
+            text_threshold: 0.15,
             translator: "koharu/hy-mt3-7b".into(),
             target: "zh-TW".into(),
             instructions: "Giữ nguyên tên riêng.".into(),
@@ -2220,6 +2552,11 @@ mod tests {
         std::fs::write(&path, r#"{"ocr":"paddle","inpainter":"aot","grow":7}"#).expect("ghi được");
         let loaded = Settings::load(&path);
         assert_eq!((loaded.ocr.as_str(), loaded.inpainter.as_str(), loaded.grow), ("hayai", "lama", 7));
+        assert_eq!(loaded.text_threshold, TEXT_THRESHOLD, "file cũ chưa có ngưỡng: mặc định");
+
+        // Ngưỡng ngoài khoảng (sửa tay) về mặc định.
+        std::fs::write(&path, r#"{"textThreshold":0}"#).expect("ghi được");
+        assert_eq!(Settings::load(&path).text_threshold, TEXT_THRESHOLD);
         assert!(loaded.flat && loaded.prompt == PROMPT);
         assert_eq!(loaded.translator, translate::DEFAULT, "file cũ chưa có model dịch");
         assert_eq!(loaded.target, "vi");
