@@ -26,15 +26,17 @@ còn trống nhiều chỗ, chạy `run.bat`. Trang cài đặt và chạy thử
 - **Lần đầu** helper tải thư viện native vào thư mục `store` **nằm cạnh file exe**: CUDA
   13.3, libtorch, llama.cpp, stable-diffusion.cpp — khoảng 3,7 GB. Nó tải cả bốn dù có
   thứ chưa dùng tới — đó là cách `koharu_runtime::device()` làm việc.
-- Mỗi model tải trọng số ở lần dùng đầu tiên, cũng vào `store`. Phần tô màu tải vào thư
-  mục `colorize` cạnh file exe (khoảng 160 MB; nếu máy còn dữ liệu của helper 0.1.x thì
-  chép từ đó sang).
+- Mỗi model tải trọng số ở lần dùng đầu tiên, cũng vào `store`: các engine tô màu tạo
+  ảnh vào `store\huggingface`, ba file của manga-v2 vào `store\colorize` (khoảng 160 MB;
+  nếu máy còn dữ liệu của helper 0.1.x thì chép từ đó sang). Đến 0.2.2 thư mục
+  `colorize` nằm cạnh file exe; từ 0.2.3 file ở đó được dời vào kho ở lần tô màu đầu
+  (cùng ổ là đổi tên, khác ổ thì chép rồi xoá bản cũ).
 - Các lựa chọn mặc định nằm trong `config.json` cạnh file exe.
 - **Đổi thư mục model**: ô "Thư mục model" trên trang cài đặt → "Lưu thư mục" → "Khởi
-  động lại". Đó là thư mục thay cho `store` (thư viện native và mọi model; thư mục
-  `colorize` vẫn ở cạnh file exe), lưu trong `config.json` (`store`; rỗng là mặc định).
+  động lại". Đó là thư mục thay cho `store` (thư viện native và mọi model, cả
+  `colorize`), lưu trong `config.json` (`store`; rỗng là mặc định).
   Helper không chuyển file nào: muốn khỏi tải lại thì chép các thư mục con của kho cũ
-  (`cuda`, `torch`, `llama`, `diffusion`, `koharu-torch`, `huggingface`) sang thư mục mới
+  (`cuda`, `torch`, `llama`, `diffusion`, `koharu-torch`, `huggingface`, `colorize`) sang thư mục mới
   trước khi khởi động lại. Thư mục đã đặt mà không ghi được (ổ đã tháo) thì lần chạy
   đó dùng lại `store` cạnh file exe và trang cài đặt báo lý do. Chỉ trang cài đặt của
   helper đổi được thư mục này (`POST /store`); MC-Trans và extension thì không.

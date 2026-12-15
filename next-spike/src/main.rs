@@ -1831,7 +1831,7 @@ fn color_hint(text: &str) -> Option<String> {
 fn colorize_engines(machine: &engines::Machine) -> serde_json::Value {
     let manga_v2_ready = [ORT_DLL_FILE, DIRECTML_DLL_FILE, COLORIZER_FILE]
         .iter()
-        .all(|name| colorize_dir().join(name).is_file());
+        .all(|name| find_asset(name, &colorize_dir(), &exe_dir()).is_some());
     serde_json::json!({
         "engines": engines::Engine::ALL.map(|engine| serde_json::json!({
             "id": engine.name(),
@@ -2255,9 +2255,66 @@ struct ColorizeResponse {
     colorized_image: String,
 }
 
-/// Thư mục `colorize` cạnh file exe: nơi các file của phần tô màu được tải về.
+/// Thư mục `colorize` trong kho: nơi các file của manga-v2 được tải về. Nằm trong
+/// kho để mọi thứ helper tải về đi theo một thư mục người dùng chọn (các engine
+/// tạo ảnh vốn đã ở `huggingface\` của kho). Đến 0.2.2 nó nằm cạnh file exe;
+/// `find_asset` còn tìm ở đó và `move_into_store` dời file sang.
 fn colorize_dir() -> PathBuf {
-    config_path().with_file_name("colorize")
+    koharu_runtime::store().join("colorize")
+}
+
+/// Thư mục chứa file exe (cùng chỗ với `config.json`).
+fn exe_dir() -> PathBuf {
+    config_path().parent().map(Path::to_owned).unwrap_or_default()
+}
+
+/// Chỗ đang có file `name` của phần tô màu: trong kho (`home`), rồi các chỗ cũ
+/// cạnh file exe — `colorize\` của bản ≤ 0.2.2, cạnh exe, `models\`.
+fn find_asset(name: &str, home: &Path, exe_dir: &Path) -> Option<PathBuf> {
+    [
+        home.join(name),
+        exe_dir.join("colorize").join(name),
+        exe_dir.join(name),
+        exe_dir.join("models").join(name),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+/// Dời file `old` của thư mục `colorize` cũ vào `home`. Cùng ổ là đổi tên; khác
+/// ổ thì chép (vài trăm MB) rồi xoá bản cũ. Không dời được thì dùng tại chỗ —
+/// tô màu vẫn chạy, lần sau thử lại. Thư mục cũ rỗng thì xoá.
+fn move_into_store(old: &Path, home: &Path) -> PathBuf {
+    let Some(name) = old.file_name() else {
+        return old.to_owned();
+    };
+    if old.parent() == Some(home) {
+        return old.to_owned();
+    }
+    let dest = home.join(name);
+    let moved = std::fs::create_dir_all(home).is_ok()
+        && (std::fs::rename(old, &dest).is_ok() || {
+            // Ghi ra file tạm rồi đổi tên: file dở dang không bao giờ mang tên thật.
+            let part = home.join(format!("{}.part", name.to_string_lossy()));
+            let copied = std::fs::copy(old, &part).is_ok() && std::fs::rename(&part, &dest).is_ok();
+            if copied {
+                let _ = std::fs::remove_file(old);
+            } else {
+                let _ = std::fs::remove_file(&part);
+            }
+            copied
+        });
+    if !moved {
+        tracing::warn!("không dời được {} vào {}; dùng tại chỗ", old.display(), home.display());
+        return old.to_owned();
+    }
+    tracing::info!("dời {} → {}", old.display(), dest.display());
+    if let Some(dir) = old.parent()
+        && dir.file_name().is_some_and(|n| n == "colorize")
+    {
+        let _ = std::fs::remove_dir(dir); // chỉ xoá được khi đã rỗng
+    }
+    dest
 }
 
 /// Các thư mục dữ liệu helper 0.1.x có thể đã dùng trên máy này. Người cập nhật
@@ -2284,11 +2341,14 @@ fn legacy_data_dirs() -> Vec<PathBuf> {
 /// 0.1.x đã tải (chép sang, để thư mục cũ xoá được), hoặc tải về một lần. Blocking.
 fn ensure_asset(name: &str) -> anyhow::Result<PathBuf> {
     let home = colorize_dir();
-    let exe_dir = home.parent().map(Path::to_owned).unwrap_or_default();
-    for candidate in [home.join(name), exe_dir.join(name), exe_dir.join("models").join(name)] {
-        if candidate.is_file() {
-            return Ok(candidate);
+    let exe_dir = exe_dir();
+    if let Some(found) = find_asset(name, &home, &exe_dir) {
+        // Chỉ file của thư mục `colorize` cũ được dời; file người dùng tự đặt
+        // cạnh exe hay trong `models\` để nguyên.
+        if found.parent() == Some(exe_dir.join("colorize").as_path()) {
+            return Ok(move_into_store(&found, &home));
         }
+        return Ok(found);
     }
     std::fs::create_dir_all(&home)
         .with_context(|| format!("không tạo được {}", home.display()))?;
@@ -2782,6 +2842,60 @@ mod tests {
         let file = root.join("file");
         std::fs::write(&file, b"").expect("ghi được");
         assert!(writable(&file.join("store")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_colour_file_from_beside_the_exe_moves_into_the_store() {
+        let root = std::env::temp_dir().join(format!("mctrans-colorize-{}", nanoid::nanoid!(8)));
+        let exe = root.join("helper");
+        let home = exe.join("store").join("colorize");
+        let old_dir = exe.join("colorize");
+        std::fs::create_dir_all(&old_dir).expect("tạo được");
+        std::fs::write(old_dir.join("colorizer.onnx"), b"onnx").expect("ghi được");
+
+        let found = find_asset("colorizer.onnx", &home, &exe).expect("thấy file ở chỗ cũ");
+        assert_eq!(found, old_dir.join("colorizer.onnx"));
+        let used = move_into_store(&found, &home);
+        assert_eq!(used, home.join("colorizer.onnx"));
+        assert_eq!(std::fs::read(&used).expect("đọc được"), b"onnx");
+        assert!(!old_dir.exists(), "thư mục cũ đã rỗng thì xoá");
+        // Lần sau thấy ngay trong kho.
+        assert_eq!(find_asset("colorizer.onnx", &home, &exe), Some(home.join("colorizer.onnx")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_colour_file_that_cannot_move_is_used_where_it_is() {
+        let root = std::env::temp_dir().join(format!("mctrans-colorize-{}", nanoid::nanoid!(8)));
+        let exe = root.join("helper");
+        let old_dir = exe.join("colorize");
+        std::fs::create_dir_all(&old_dir).expect("tạo được");
+        std::fs::write(old_dir.join("DirectML.dll"), b"dll").expect("ghi được");
+        // Một FILE đứng ở chỗ thư mục kho: không tạo được thư mục đích.
+        std::fs::write(exe.join("store"), b"").expect("ghi được");
+        let home = exe.join("store").join("colorize");
+
+        let old = old_dir.join("DirectML.dll");
+        assert_eq!(move_into_store(&old, &home), old);
+        assert_eq!(std::fs::read(&old).expect("vẫn còn"), b"dll");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn colour_files_are_looked_for_in_the_store_first_then_beside_the_exe() {
+        let root = std::env::temp_dir().join(format!("mctrans-colorize-{}", nanoid::nanoid!(8)));
+        let exe = root.join("helper");
+        let home = root.join("D").join("store").join("colorize");
+        assert_eq!(find_asset("onnxruntime.dll", &home, &exe), None);
+        std::fs::create_dir_all(exe.join("models")).expect("tạo được");
+        std::fs::write(exe.join("models").join("onnxruntime.dll"), b"").expect("ghi được");
+        assert_eq!(find_asset("onnxruntime.dll", &home, &exe), Some(exe.join("models").join("onnxruntime.dll")));
+        std::fs::write(exe.join("onnxruntime.dll"), b"").expect("ghi được");
+        assert_eq!(find_asset("onnxruntime.dll", &home, &exe), Some(exe.join("onnxruntime.dll")));
+        std::fs::create_dir_all(&home).expect("tạo được");
+        std::fs::write(home.join("onnxruntime.dll"), b"").expect("ghi được");
+        assert_eq!(find_asset("onnxruntime.dll", &home, &exe), Some(home.join("onnxruntime.dll")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
