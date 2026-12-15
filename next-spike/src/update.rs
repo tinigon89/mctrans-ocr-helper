@@ -19,6 +19,25 @@ pub fn relaunched() -> bool {
     std::env::var_os(RELAUNCHED_ENV).is_some()
 }
 
+/// Helper do ứng dụng MCAI (bản desktop) chạy và quản lý: app giữ tiến trình con,
+/// tự cập nhật file exe và ghi hash của nó. Khi đó helper không tự chạy lại trong
+/// cửa sổ mới, không tự thay file exe, và lỗi lúc khởi động không chờ Enter.
+pub const MANAGED_ENV: &str = "MCTRANS_HELPER_MANAGED";
+
+/// Mã thoát của `/restart` khi được quản lý: app thấy mã này thì chạy lại helper.
+pub const RESTART_EXIT_CODE: i32 = 75;
+
+/// Lời trả về cho `POST /update` khi được quản lý.
+pub const MANAGED_UPDATE_MESSAGE: &str = "Bản helper này do ứng dụng MCAI cập nhật.";
+
+fn managed_value(value: Option<&std::ffi::OsStr>) -> bool {
+    matches!(value, Some(v) if !v.is_empty() && v != "0")
+}
+
+pub fn managed() -> bool {
+    managed_value(std::env::var_os(MANAGED_ENV).as_deref())
+}
+
 /// (đang chạy, mới nhất trên GitHub). Blocking — gọi ngoài runtime async.
 pub fn check_latest() -> anyhow::Result<(String, String)> {
     let current = env!("CARGO_PKG_VERSION").to_string();
@@ -79,6 +98,11 @@ pub fn cleanup_update_temp() {
 /// Chạy lại file exe (có thể vừa được thay) trong một cửa sổ console mới rồi
 /// thoát tiến trình này.
 pub fn relaunch_and_exit() -> ! {
+    // Được quản lý: không mở console mới — app giữ tiến trình con và tự chạy lại khi
+    // thấy mã 75; một bản tự chạy lại sẽ thành tiến trình mồ côi app không biết tới.
+    if managed() {
+        std::process::exit(RESTART_EXIT_CODE);
+    }
     if let Ok(exe) = std::env::current_exe() {
         let mut command = std::process::Command::new(&exe);
         #[cfg(windows)]
@@ -91,4 +115,23 @@ pub fn relaunch_and_exit() -> ! {
         let _ = command.spawn();
     }
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_follows_the_environment_variable() {
+        assert!(!managed_value(None));
+        assert!(managed_value(Some(std::ffi::OsStr::new("1"))));
+        assert!(!managed_value(Some(std::ffi::OsStr::new(""))));
+        assert!(!managed_value(Some(std::ffi::OsStr::new("0"))));
+        // SAFETY: không test nào khác đọc biến này.
+        unsafe { std::env::set_var(MANAGED_ENV, "1") };
+        assert!(managed());
+        unsafe { std::env::remove_var(MANAGED_ENV) };
+        assert!(!managed());
+        assert_eq!(RESTART_EXIT_CODE, 75);
+    }
 }

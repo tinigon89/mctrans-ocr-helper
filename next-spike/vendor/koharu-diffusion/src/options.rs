@@ -213,11 +213,15 @@ impl From<SampleMethod> for Value<'_> {
 
 /// An image sd.cpp copied in, `[channels, width, height]` from the most
 /// contiguous dimension, as an `image` crate buffer lays its pixels out.
-struct Tensor(NonNull<sys::sd_tensor_t>);
+pub(crate) struct Tensor(NonNull<sys::sd_tensor_t>);
 
 impl Tensor {
     /// `image` copied in, `None` when sd.cpp couldn't.
-    fn new(image: &RgbImage) -> Option<Self> {
+    pub(crate) fn as_ptr(&self) -> *const sys::sd_tensor_t {
+        self.0.as_ptr()
+    }
+
+    pub(crate) fn new(image: &RgbImage) -> Option<Self> {
         let shape = [3, i64::from(image.width()), i64::from(image.height())];
         let pixels = image.as_raw();
         NonNull::new(unsafe {

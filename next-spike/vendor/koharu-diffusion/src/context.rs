@@ -43,6 +43,8 @@ struct Raw {
     pointer: NonNull<sys::sd_ctx_t>,
     /// A stop, which sd.cpp forgets as a generation starts.
     stopped: AtomicBool,
+    /// MC-Trans: chương trình DGL của lần `generate` gần nhất.
+    program: std::sync::Mutex<Option<String>>,
 }
 
 // sd.cpp runs one call at a time on a context, refusing another as busy
@@ -65,6 +67,11 @@ impl Canceller {
     pub fn cancel(&self) {
         self.0.stopped.store(true, Ordering::Relaxed);
         unsafe { sys::sd_cancel_generation(self.0.pointer.as_ptr(), sys::SD_CANCEL_ALL) };
+        // MC-Trans: và chương trình DGL đang chạy trên context này, nếu có.
+        let script = unsafe { sys::sd_ctx_get_dgl_ctx(self.0.pointer.as_ptr()) };
+        if !script.is_null() {
+            unsafe { sys::sd_dgl_ctx_cancel(script) };
+        }
     }
 }
 
@@ -87,6 +94,7 @@ impl Context {
         options.set("params_backend", params.params_backend.as_deref())?;
         options.set("max_vram", params.max_vram.as_deref())?;
         options.set("lora_apply_mode", params.lora_apply_mode.as_deref())?;
+        options.set("attn_type", params.attn_type.as_deref())?;
         options.set("vae_path", params.vae.as_deref())?;
         options.set("llm_path", params.llm.as_deref())?;
         options.set("llm_vision_path", params.llm_vision.as_deref())?;
@@ -110,6 +118,7 @@ impl Context {
             context: Arc::new(Raw {
                 pointer: NonNull::new(context).ok_or(LoadError::NullResult)?,
                 stopped: AtomicBool::new(false),
+                program: std::sync::Mutex::new(None),
             }),
         };
         if !unsafe { sys::sd_ctx_supports_image_generation(context.context.pointer.as_ptr()) } {
@@ -162,7 +171,80 @@ impl Context {
             }
             status => return Err(StatusError::last(status).into()),
         }
-        Generated(NonNull::new(result).ok_or(GenerateError::NullResult)?).images()
+        let generated = Generated(NonNull::new(result).ok_or(GenerateError::NullResult)?);
+        let images = generated.images()?;
+        let program = generated.program();
+        if let (Ok(path), Some(program)) = (std::env::var("MCTRANS_DUMP_DGL"), &program) {
+            let _ = std::fs::write(path, program);
+        }
+        *self.program_slot() = program;
+        Ok(images)
+    }
+
+    /// MC-Trans: chương trình DGL mà lần `generate` gần nhất đã chạy (sd.cpp tự sinh nó từ
+    /// các tuỳ chọn). Dùng làm khuôn cho `run_script`.
+    pub fn last_program(&self) -> Option<String> {
+        self.program_slot().clone()
+    }
+
+    fn program_slot(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.context.program.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// MC-Trans: chạy một chương trình DGL trên chính context này — cùng bộ đệm model với
+    /// `generate`, nên các lệnh `load_*` giống hệt chương trình sd.cpp sinh ra không nạp
+    /// lại gì. `images` là các tham số của `fn main(...)`, theo thứ tự tên. Trả về ảnh
+    /// trường `image` của kết quả.
+    pub fn run_script(
+        &self,
+        source: &str,
+        images: &[(&str, &RgbImage)],
+    ) -> Result<DynamicImage, GenerateError> {
+        use std::ffi::CString;
+        self.context.stopped.store(false, Ordering::Relaxed);
+        let script = unsafe { sys::sd_ctx_get_dgl_ctx(self.context.pointer.as_ptr()) };
+        if script.is_null() {
+            return Err(GenerateError::NullResult);
+        }
+        let source = CString::new(source).map_err(|_| GenerateError::NullResult)?;
+        let names: Vec<CString> = images
+            .iter()
+            .map(|(name, _)| CString::new(*name).map_err(|_| GenerateError::NullResult))
+            .collect::<Result<_, _>>()?;
+        let tensors: Vec<crate::options::Tensor> = images
+            .iter()
+            .map(|(_, image)| crate::options::Tensor::new(image).ok_or(GenerateError::NullResult))
+            .collect::<Result<_, _>>()?;
+        let inputs: Vec<sys::sd_dgl_input_t> = names
+            .iter()
+            .zip(&tensors)
+            .map(|(name, tensor)| sys::sd_dgl_input_t {
+                name: name.as_ptr(),
+                kind: sys::SD_DGL_INPUT_TENSOR,
+                value: sys::sd_dgl_input_t__bindgen_ty_1 { tensor: tensor.as_ptr() },
+            })
+            .collect();
+
+        let _turn = Turn::take(Library::Ggml);
+        if self.context.stopped.load(Ordering::Relaxed) {
+            return Err(StatusError::Cancelled("stopped before its turn".to_owned()).into());
+        }
+        let mut result = ptr::null_mut();
+        LOGGED.set(Some(Vec::new()));
+        let status = unsafe {
+            sys::sd_dgl_run(script, source.as_ptr(), inputs.as_ptr(), inputs.len(), &mut result)
+        };
+        let logged = LOGGED.take().unwrap_or_default();
+        match status {
+            sys::SD_STATUS_OK => {}
+            sys::SD_STATUS_GENERATION_FAILED if !logged.is_empty() => {
+                return Err(StatusError::GenerationFailed(logged.join("; ")).into());
+            }
+            status => return Err(StatusError::last(status).into()),
+        }
+        let result = ScriptResult(NonNull::new(result).ok_or(GenerateError::NullResult)?);
+        let tensor = unsafe { sys::sd_dgl_result_tensor(result.0.as_ptr(), c"image".as_ptr()) };
+        copied(tensor).ok_or(GenerateError::Output)
     }
 }
 
@@ -185,30 +267,60 @@ impl Generated {
     }
 }
 
+impl Generated {
+    /// Chương trình DGL của ảnh đầu.
+    fn program(&self) -> Option<String> {
+        let info = unsafe { sys::sd_result_get_generation_info(self.0.as_ptr(), 0) };
+        (!info.is_null()).then(|| unsafe { CStr::from_ptr(info) }.to_string_lossy().into_owned())
+    }
+}
+
 impl Drop for Generated {
     fn drop(&mut self) {
         unsafe { sys::sd_result_free(self.0.as_ptr()) };
     }
 }
 
+/// Kết quả của một chương trình DGL, giữ các tensor của nó tới khi được giải phóng.
+struct ScriptResult(NonNull<sys::sd_dgl_result_t>);
+
+impl Drop for ScriptResult {
+    fn drop(&mut self) {
+        unsafe { sys::sd_dgl_result_free(self.0.as_ptr()) };
+    }
+}
+
 /// A result's image, copied out; `None` when it isn't the `[channels, width,
 /// height]` RGB or RGBA image sd.cpp makes.
 fn copied(tensor: *const sys::sd_tensor_t) -> Option<DynamicImage> {
-    if tensor.is_null()
-        || unsafe { sys::sd_tensor_type(tensor) } != sys::SD_TENSOR_U8 as sys::sd_tensor_type_t
-        || unsafe { sys::sd_tensor_rank(tensor) } != 3
-    {
+    if tensor.is_null() {
         return None;
     }
+    // MC-Trans: chương trình DGL trả ảnh F32 0..1, có khi kèm chiều thứ tư (khung) bằng 1.
+    let rank = unsafe { sys::sd_tensor_rank(tensor) };
+    if rank != 3 && !(rank == 4 && unsafe { sys::sd_tensor_dim(tensor, 3) } == 1) {
+        return None;
+    }
+    let kind = unsafe { sys::sd_tensor_type(tensor) };
     let [channels, width, height] =
         [0, 1, 2].map(|axis| u32::try_from(unsafe { sys::sd_tensor_dim(tensor, axis) }).ok());
     let (channels, width, height) = (channels?, width?, height?);
-    let data = unsafe { sys::sd_tensor_data(tensor) }.cast::<u8>();
+    let count = (channels * width * height) as usize;
+    let data = unsafe { sys::sd_tensor_data(tensor) };
     if data.is_null() {
         return None;
     }
     let length = unsafe { sys::sd_tensor_byte_size(tensor) };
-    let pixels = unsafe { slice::from_raw_parts(data, length) }.to_vec();
+    let pixels = if kind == sys::SD_TENSOR_U8 as sys::sd_tensor_type_t && length >= count {
+        unsafe { slice::from_raw_parts(data.cast::<u8>(), count) }.to_vec()
+    } else if kind == sys::SD_TENSOR_F32 as sys::sd_tensor_type_t && length >= count * 4 {
+        unsafe { slice::from_raw_parts(data.cast::<f32>(), count) }
+            .iter()
+            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect()
+    } else {
+        return None;
+    };
     match channels {
         3 => RgbImage::from_raw(width, height, pixels).map(DynamicImage::ImageRgb8),
         4 => RgbaImage::from_raw(width, height, pixels).map(DynamicImage::ImageRgba8),

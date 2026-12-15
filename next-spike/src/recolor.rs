@@ -34,6 +34,15 @@ the second image, in every panel, give them exactly the same hair color, eye col
 colors as in the first image. Keep every line, every speech bubble and all the text of the second \
 image exactly where they are; speech bubbles stay white. Do not redraw, add or remove anything.";
 
+/// Lời nhắc cho Qwen-Image: câu mặc định, thêm gợi ý màu `hint` của người dùng.
+pub fn prompt(reference: bool, hint: Option<&str>) -> String {
+    let base = if reference { PROMPT_WITH_REFERENCE } else { PROMPT };
+    match hint {
+        Some(hint) => format!("{base} Use these colors: {hint}."),
+        None => base.to_owned(),
+    }
+}
+
 /// Bán kính (sigma, tính theo pixel của ẢNH SINH) chia tần số thấp / cao: đủ rộng để
 /// nuốt nét mềm của model, đủ hẹp để bóng đổ của nó còn lại.
 const SPLIT_SIGMA: f32 = 2.0;

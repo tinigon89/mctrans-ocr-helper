@@ -1,0 +1,69 @@
+# version: 0.0.0
+
+var {
+    cfg_scale = 1.0
+    custom_sigmas = [1.0, 0.8999999761581421, 0.75, 0.5, 0.0]
+    eta = 0.0
+    height = 1216
+    method = "euler"
+    model_path = "models/v20/Qwen-Rapid-NSFW-v20_Q4_k.gguf"
+    negative_prompt = ""
+    prompt = "Color this panelpainter on image1 with girl blue hair, purple cloth."
+    rng_type = "cuda"
+    scheduler = "discrete"
+    seed = 1000
+    steps = 4
+    text_path = "models/Qwen2.5-VL-7B-Instruct.Q4_K_M.gguf"
+    vae_path = "models/split_files/vae/qwen_image_vae.safetensors"
+    width = 864
+
+}
+
+fn fit_canvas(input, width, height, mode) {
+    shape = tensor::shape(input)
+    crop_width = math::min(shape[1], math::floor(shape[2] * width / height))
+    crop_height = math::min(shape[2], math::floor(shape[1] * height / width))
+    start = [math::floor((shape[1] - crop_width) / 2), math::floor((shape[2] - crop_height) / 2)]
+    cropped = tensor::crop(input, axes = [1, 2], start = start, size = [crop_width, crop_height])
+    return tensor::interpolate(cropped, size = [width, height], axes = [1, 2], mode = mode)
+}
+
+fn slice_sigmas_by_strength(sigmas, strength) {
+    steps = tensor::numel(sigmas) - 1
+    retained = math::min(math::floor(steps * strength) + 1, steps)
+    return sigmas[steps - retained:]
+}
+
+
+fn main(reference_0) {
+    base_model = load_dit(model_path, backend = "CUDA0", family = "qwen_image", model_args = "qwen_image_zero_cond_t=true")
+    base_text = load_text_encoder(text_path, backend = "CUDA0", family = "qwen_image", model_args = "qwen_image_zero_cond_t=true", params_backend = "cpu", vision_path = "models/Qwen2.5-VL-7B-Instruct.mmproj-f16.gguf")
+    vae = load_vae(vae_path, backend = "CUDA0", family = "qwen_image", model_args = "qwen_image_zero_cond_t=true", params_backend = "cpu")
+    lora_0 = load_lora("models/loras/v3/PanelPainter_v3_Qwen2511.safetensors")
+    model_0 = apply_lora(base_model, lora_0, weight = 1.0, mode = "auto")
+
+    model = model_0
+    text = base_text
+    encode_rng = make_rng(rng_type, seed = seed)
+    image_base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    base = image_base
+    reference_0_original = image::to_f32(reference_0, channels = 3)
+    reference_0_pixels = tensor::interpolate(reference_0_original, size = [864, 1216], mode = "bilinear")
+    reference_latent_0 = vae_to_dit_latents(vae, vae_encode(vae, reference_0_pixels, rng = encode_rng))
+
+    positive_text = encode_prompt(text, prompt, width = width, height = height, clip_skip = -1, media = [reference_0_original])
+    negative_text = positive_text
+    positive = positive_text
+    negative = negative_text
+    pos = predictor(model, positive, circular_x = false, circular_y = false, guidance = 3.5, prediction = "auto", ref_latents = [reference_latent_0], ref_index_mode = "increase", force_ref_timestep_zero = false)
+    neg = predictor(model, negative, circular_x = false, circular_y = false, guidance = 3.5, prediction = "auto", ref_latents = [reference_latent_0], ref_index_mode = "increase", force_ref_timestep_zero = false)
+    guided = cfg(pos, neg, scale = cfg_scale)
+    full_sigmas = tensor::vector(custom_sigmas, dtype = "f32")
+    sigmas = full_sigmas
+    rng = make_rng(rng_type, seed = seed)
+    sampler_rng = rng
+    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = guided, method = method, rng = sampler_rng, eta = eta, observer = preview(decoder = vae, circular_x = false, circular_y = false))
+    image = vae_decode(vae, dit_to_vae_latents(vae, latent))
+    return {image = image, latent = latent}
+}

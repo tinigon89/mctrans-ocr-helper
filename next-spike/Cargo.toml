@@ -6,7 +6,7 @@
 # file zip khi tự cập nhật (xem src/update.rs): đừng đổi.
 [package]
 name = "mctrans-ocr-helper"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 publish = false
 
@@ -17,7 +17,8 @@ publish = false
 # koharu 0.122.0 (2026-12-14). Ghim theo commit: upstream ra vài bản mỗi ngày và
 # không publish crate nào.
 koharu-ml = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
-koharu-runtime = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
+# Bản chép trong vendor/ (xem Cargo.toml của nó): thêm chỗ đặt thư mục kho.
+koharu-runtime = { path = "vendor/koharu-runtime" }
 # Model ngôn ngữ cục bộ (llama.cpp) cho /translate — cùng commit.
 koharu-llm = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
 # Schema của câu trả lời đi qua koharu-llm: phải cùng phiên bản với nó.
@@ -74,8 +75,11 @@ rig-core = { version = "=0.48.0-rc.1", default-features = false, features = ["te
 # connected_components trên mặt nạ glyph 1×1.
 # koharu-ml phải dùng CÙNG bản koharu-diffusion với helper (một callback log, một
 # thư viện): thay crate của koharu bằng bản chép có thêm `model_path` / `model_args`.
+# koharu-runtime cũng vậy: kho là một biến của cả tiến trình, nên koharu-ml,
+# koharu-llm và koharu-diffusion phải dùng đúng bản chép có `set_store`.
 [patch."https://github.com/koharu-rs/koharu"]
 koharu-diffusion = { path = "vendor/koharu-diffusion" }
+koharu-runtime = { path = "vendor/koharu-runtime" }
 
 [patch.crates-io]
 imageproc = { git = "https://github.com/mayocream/imageproc", rev = "8c64b41c0c715449b250d6c4e06516fe8310a7fa" }

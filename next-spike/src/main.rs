@@ -8,6 +8,8 @@
 //!   GET  /                -> trang cài đặt + thử (chọn model, chạy thử một trang)
 //!   GET  /health          -> { ok, name, version, device, … }
 //!   GET  /config, POST /config -> { ocr, inpainter, prompt, flat, grow, textThreshold, … } (lưu vào config.json)
+//!   POST /store           { path } -> thư mục kho cho lần chạy sau (rỗng = mặc định); chỉ
+//!       trang cài đặt của helper gọi được. POST /config không đổi được trường `store`.
 //!   GET  /models          -> các model chọn được, như trang Settings của app Koharu
 //!       kèm `colorize`: các bộ model tô màu, bộ nào máy này chạy nổi, còn thiếu bao nhiêu byte
 //!   POST /ocr-page        (file[, inpaint, direction, skipSfx, ocr, inpainter, prompt, flat, grow, textThreshold]) -> { boxes, cleanedImage? }
@@ -47,7 +49,7 @@ mod update;
 use std::{
     io::Cursor,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
 
@@ -55,7 +57,7 @@ use anyhow::Context;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Multipart, State},
-    http::{HeaderValue, Request, StatusCode},
+    http::{HeaderMap, HeaderValue, Request, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -360,6 +362,13 @@ struct Settings {
     /// Mức suy luận của model dịch: rỗng là theo model, hoặc off | minimal |
     /// low | medium | high.
     reasoning: String,
+    /// Độ phân giải tô màu của các bộ PanelPainter khi request không gửi `resolution`:
+    /// `standard` | `high`. MC-Trans gửi trường đó khi người dùng chọn ở app, và nó thắng.
+    colorize_resolution: String,
+    /// Thư mục kho: nơi thư viện GPU và mọi model được tải về. Rỗng là chỗ mặc
+    /// định (`store` cạnh file exe). Chỉ POST /store đổi được nó, và helper chỉ
+    /// dùng thư mục mới từ lần chạy sau.
+    store: String,
 }
 
 impl Default for Settings {
@@ -376,6 +385,8 @@ impl Default for Settings {
             instructions: String::new(),
             vision: false,
             reasoning: String::new(),
+            colorize_resolution: panel::Resolution::Standard.name().into(),
+            store: String::new(),
         }
     }
 }
@@ -402,6 +413,9 @@ impl Settings {
         }
         if !TEXT_THRESHOLD_RANGE.contains(&self.text_threshold) {
             self.text_threshold = default.text_threshold;
+        }
+        if panel::Resolution::parse(&self.colorize_resolution).is_none() {
+            self.colorize_resolution = default.colorize_resolution;
         }
         self
     }
@@ -463,6 +477,115 @@ fn mark_ready(path: &Path, reference: &str) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Thư mục kho
+// ---------------------------------------------------------------------------
+
+/// Lý do thư mục kho trong cấu hình không dùng được ở lần chạy này (helper đang
+/// dùng chỗ mặc định thay cho nó). Trang cài đặt hiện dòng này.
+static STORE_ERROR: OnceLock<String> = OnceLock::new();
+
+/// Đường dẫn người dùng nhập cho thư mục kho: `None` là chỗ mặc định. Bỏ khoảng
+/// trắng và cặp dấu nháy quanh nó ("Copy as path" của Explorer kèm dấu nháy).
+/// Đường dẫn tương đối bị từ chối: nó sẽ tính từ thư mục helper đang đứng, thứ
+/// thay đổi theo cách chạy.
+fn store_folder(text: &str) -> Result<Option<PathBuf>, String> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(text)
+        .trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let folder = PathBuf::from(text);
+    if !folder.is_absolute() {
+        return Err(format!(
+            "'{text}' không phải đường dẫn đầy đủ (ví dụ D:\\mctrans-models)"
+        ));
+    }
+    Ok(Some(folder))
+}
+
+/// Tạo `folder` nếu chưa có và thử ghi một file vào đó.
+fn writable(folder: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(folder)
+        .map_err(|error| format!("không tạo được {}: {error}", folder.display()))?;
+    let probe = folder.join(format!(".mctrans-helper-{}", nanoid::nanoid!(8)));
+    std::fs::write(&probe, b"")
+        .map_err(|error| format!("không ghi được vào {}: {error}", folder.display()))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Đặt kho theo cấu hình. Phải chạy trước mọi lời gọi vào koharu: đường dẫn kho
+/// được chốt ở lần đầu nó được dùng. Thư mục không dùng được (ổ đã tháo, hết
+/// quyền ghi) thì dùng chỗ mặc định và ghi lại lý do — helper vẫn phải chạy được
+/// để người dùng mở trang cài đặt mà sửa.
+fn place_store(settings: &Settings) {
+    let problem = match store_folder(&settings.store) {
+        Ok(None) => None,
+        Ok(Some(folder)) => match writable(&folder) {
+            Ok(()) => {
+                koharu_runtime::set_store(folder);
+                None
+            }
+            Err(error) => Some(error),
+        },
+        Err(error) => Some(error),
+    };
+    if let Some(problem) = problem {
+        tracing::warn!(
+            "thư mục model đã đặt không dùng được ({problem}); dùng {}",
+            koharu_runtime::default_store().display()
+        );
+        let _ = STORE_ERROR.set(problem);
+    }
+    tracing::info!("thư mục model: {}", koharu_runtime::store().display());
+}
+
+/// Thư mục kho cho trang cài đặt: `path` đang dùng, `saved` trong cấu hình (rỗng
+/// là mặc định), `pending` khi hai cái khác nhau — tức cần khởi động lại.
+fn store_status(settings: &Settings) -> serde_json::Value {
+    let current = koharu_runtime::store();
+    let wanted = match store_folder(&settings.store) {
+        Ok(Some(folder)) => folder,
+        _ => koharu_runtime::default_store(),
+    };
+    serde_json::json!({
+        "path": current.display().to_string(),
+        "saved": settings.store,
+        "default": koharu_runtime::default_store().display().to_string(),
+        "pending": wanted != current,
+        "error": STORE_ERROR.get(),
+    })
+}
+
+/// Request có tới từ chính trang cài đặt của helper không. Mọi trang web đều gọi
+/// được helper (CORS mở cho MC-Trans), nhưng đổi thư mục kho là đổi nơi helper
+/// ghi và dọn file trên máy: chỉ trang của nó — cùng origin, địa chỉ loopback —
+/// hoặc một chương trình trên máy (không gửi `Origin`) mới được làm.
+/// So `Origin` với `Host` chứ không tin riêng `Host`: một trang lạ trỏ tên miền
+/// của nó về 127.0.0.1 (DNS rebinding) có `Host` khớp nhưng không phải loopback.
+fn own_page(origin: Option<&str>, host: Option<&str>) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    let Some(host) = host else {
+        return false;
+    };
+    if origin != format!("http://{host}") {
+        return false;
+    }
+    let name = match host.strip_prefix('[') {
+        // IPv6: "[::1]:7842".
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host, |(name, _port)| name),
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "::1")
+}
+
 #[derive(Clone)]
 struct AppState {
     device: &'static Device,
@@ -510,7 +633,7 @@ async fn main() -> anyhow::Result<()> {
     let result = run().await;
     // Sau khi cập nhật / khởi động lại, file exe chạy thẳng trong một cửa sổ console
     // mới (không qua run.bat): không dừng lại thì lỗi lúc khởi động biến mất cùng cửa sổ.
-    if let (Err(error), true) = (&result, update::relaunched()) {
+    if let (Err(error), true) = (&result, update::relaunched() && !update::managed()) {
         eprintln!("\nLỗi: {error:#}\n\nNhấn Enter để đóng…");
         let _ = std::io::stdin().read_line(&mut String::new());
     }
@@ -533,6 +656,10 @@ async fn run() -> anyhow::Result<()> {
 
     // File exe cũ mà lần cập nhật trước để lại.
     update::cleanup_update_temp();
+
+    // Cấu hình đọc trước mọi thứ của koharu: nó mang thư mục kho.
+    let settings = Settings::load(&config_path());
+    place_store(&settings);
 
     // Giữ cổng trước khi tải / nạp bất cứ thứ gì: nếu cổng bận thì báo ngay.
     let bind = std::env::var("MCTRANS_HELPER_BIND").unwrap_or_else(|_| BIND.to_string());
@@ -608,7 +735,7 @@ async fn run() -> anyhow::Result<()> {
             denoiser: None,
             painter: None,
         })),
-        settings: Arc::new(Mutex::new(Settings::load(&config_path()))),
+        settings: Arc::new(Mutex::new(settings)),
         runtime: tokio::runtime::Handle::current(),
         colorize_last: Arc::new(Mutex::new(Instant::now())),
     };
@@ -618,6 +745,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/", get(test_page))
         .route("/health", get(health))
         .route("/config", get(get_config).post(post_config))
+        .route("/store", post(post_store))
         .route("/models", get(models_handler))
         .route("/ocr-page", post(ocr_page))
         .route("/detect", post(detect_handler))
@@ -1577,6 +1705,7 @@ async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
         "translator": settings.translator,
         "target": settings.target,
         "loaded": loaded,
+        "store": store_status(&settings),
         "vram": memory.map(|m| serde_json::json!({ "free": m.free, "total": m.total })),
         // File đang tải về (model lần đầu dùng), để trang web báo tiến trình.
         "download": progress::current().map(|d| serde_json::json!({
@@ -1591,8 +1720,12 @@ async fn get_config(State(s): State<AppState>) -> Json<Settings> {
 
 async fn post_config(
     State(s): State<AppState>,
-    Json(new): Json<Settings>,
+    Json(mut new): Json<Settings>,
 ) -> Result<Json<Settings>, AppError> {
+    // Thư mục kho không đổi qua đây: POST /config thay cả cấu hình và nơi gọi nào
+    // cũng gọi được (MC-Trans, extension, bản cũ chưa biết trường này) — chỉ
+    // POST /store, từ trang cài đặt của helper, mới đổi nó.
+    new.store = s.settings().store;
     if OcrKind::parse(&new.ocr).is_none() {
         return Err(AppError::bad(format!("bộ đọc '{}' không có", new.ocr)));
     }
@@ -1609,12 +1742,56 @@ async fn post_config(
     if !TEXT_THRESHOLD_RANGE.contains(&new.text_threshold) {
         return Err(AppError::bad("ngưỡng dò chữ phải từ 0.05 tới 0.9"));
     }
+    if panel::Resolution::parse(&new.colorize_resolution).is_none() {
+        return Err(AppError::bad(format!(
+            "độ phân giải tô màu '{}' không có (standard | high)",
+            new.colorize_resolution
+        )));
+    }
     *s.settings.lock().unwrap_or_else(|e| e.into_inner()) = new.clone();
     // Không lưu được thì cấu hình vẫn có hiệu lực tới khi tắt; báo trong log.
     if let Err(error) = new.save(&config_path()) {
         tracing::warn!("{error:#}");
     }
     Ok(Json(new))
+}
+
+#[derive(Deserialize)]
+struct StoreRequest {
+    /// Đường dẫn đầy đủ; rỗng là về chỗ mặc định.
+    path: String,
+}
+
+/// POST /store — đặt thư mục kho cho các lần chạy sau. Không chuyển file nào: kho
+/// đang dùng vẫn được dùng tới khi helper khởi động lại, và thứ đã tải ở đó phải
+/// tự chép sang nếu không muốn tải lại.
+async fn post_store(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<StoreRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let text = |name| headers.get(name).and_then(|value: &HeaderValue| value.to_str().ok());
+    if !own_page(text(header::ORIGIN), text(header::HOST)) {
+        return Err(AppError(
+            StatusCode::FORBIDDEN,
+            "thư mục model chỉ đổi được từ trang cài đặt của helper".into(),
+        ));
+    }
+    let folder = store_folder(&request.path).map_err(AppError::bad)?;
+    if let Some(folder) = &folder {
+        writable(folder).map_err(AppError::bad)?;
+    }
+    let mut new = s.settings();
+    new.store = folder.map(|folder| folder.display().to_string()).unwrap_or_default();
+    // Chỉ có tác dụng từ lần chạy sau, nên không ghi được file thì coi như chưa đổi.
+    new.save(&config_path())
+        .map_err(|error| AppError::internal(format!("{error:#}")))?;
+    *s.settings.lock().unwrap_or_else(|e| e.into_inner()) = new.clone();
+    tracing::info!(
+        "thư mục model cho lần chạy sau: {}",
+        if new.store.is_empty() { "(mặc định)" } else { &new.store }
+    );
+    Ok(Json(store_status(&new)))
 }
 
 /// GET /models — các model chọn được ở từng bước, như trang Settings của app
@@ -1630,6 +1807,24 @@ fn machine(state: &AppState) -> engines::Machine {
         vram: if cpu { 0 } else { state.device.memory().total },
         ram: system.total_memory(),
     }
+}
+
+/// Độ dài tối đa của gợi ý màu, ký tự.
+const HINT_MAX_CHARS: usize = 300;
+
+/// Gợi ý màu đã làm sạch: một dòng, không NUL, không dấu chấm cuối (lời nhắc tự thêm),
+/// tối đa `HINT_MAX_CHARS` ký tự. Rỗng = không có.
+fn color_hint(text: &str) -> Option<String> {
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(HINT_MAX_CHARS)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let line = line.trim_end_matches(['.', ',', ';', ' ']).to_owned();
+    (!line.is_empty()).then_some(line)
 }
 
 /// Các model tô màu, mạnh trước, kèm cái hợp với máy này — `/models`.
@@ -1648,8 +1843,13 @@ fn colorize_engines(machine: &engines::Machine) -> serde_json::Value {
             "minVram": engine.min_vram(),
             "minRam": engine.min_ram(),
             "fits": engine.fits(machine),
+            // Engine nhận `resolution` (standard | high) ở `/colorize`: các bộ PanelPainter.
+            "resolutions": engine.resolutions(),
         })),
         "recommended": engines::recommended(machine).name(),
+        // `/colorize` nhận `hint` (gợi ý màu, ghép vào lời nhắc của model). Bản trước
+        // không có khoá này và bỏ qua trường đó.
+        "hint": true,
         "vram": machine.vram,
         "ram": machine.ram,
     })
@@ -2186,10 +2386,14 @@ fn ensure_denoiser(models: &mut Models) -> anyhow::Result<()> {
 ///   reference  (file) ảnh mẫu màu — một trang đã tô, một ảnh nhân vật — đưa cho
 ///              model trước trang cần tô, để màu nhân vật giống nhau giữa các trang
 ///   size       cạnh của lưới model vẽ (512–1536, mặc định 1024)
-///   merge      "text" (mặc định: ảnh model vẽ, vùng chữ lấy lại từ trang gốc) |
-///              "detail" (màu của model, nét của trang gốc — hợp trang nét trơn, có
-///              quầng trên trang screentone) | "none" (ảnh model vẽ, chỉ phóng lên
-///              cỡ gốc)
+///   merge      "none" (mặc định: ảnh model vẽ, chỉ đưa về cỡ gốc — app đè bản dịch
+///              lên bằng ô có nền) | "text" (vùng chữ lấy lại từ trang gốc; model vẽ
+///              lại chữ lệch chỗ nên có thể ra chữ đôi, mảng trắng) | "detail" (màu của
+///              model, nét của trang gốc — hợp trang nét trơn, có quầng trên trang
+///              screentone). Bản 0.2.2 trở về trước mặc định "text".
+///   hint       gợi ý màu ("girl blue hair, purple cloth"), ghép vào lời nhắc mặc định
+///              của model — PanelPainter cần từ khoá của nó trong lời nhắc, nên người
+///              dùng chỉ gõ phần màu. Có `prompt` thì `hint` bị bỏ qua.
 async fn colorize_handler(
     State(s): State<AppState>,
     mut form: Multipart,
@@ -2200,8 +2404,11 @@ async fn colorize_handler(
     let mut denoise = false;
     let mut engine: Option<String> = None;
     let mut prompt: Option<String> = None;
-    let mut merge = "text".to_owned();
+    let mut merge = "none".to_owned();
     let mut seed: Option<i64> = None;
+    let mut hint: Option<String> = None;
+    // Không gửi = cài đặt của helper (trang cài đặt); gửi thì request thắng.
+    let mut resolution = s.settings().colorize_resolution;
     while let Some(field) = form.next_field().await.map_err(AppError::bad)? {
         match field.name() {
             Some("seed") => seed = field.text().await.map_err(AppError::bad)?.trim().parse().ok(),
@@ -2217,6 +2424,10 @@ async fn colorize_handler(
                 prompt = (!text.trim().is_empty()).then_some(text);
             }
             Some("merge") => merge = field.text().await.map_err(AppError::bad)?.trim().to_owned(),
+            Some("hint") => hint = color_hint(&field.text().await.map_err(AppError::bad)?),
+            Some("resolution") => {
+                resolution = field.text().await.map_err(AppError::bad)?.trim().to_owned()
+            }
             _ => {}
         }
     }
@@ -2226,6 +2437,10 @@ async fn colorize_handler(
         return Err(AppError::bad(format!("merge '{merge}' không có (text | detail | none)")));
     }
 
+    let resolution = panel::Resolution::parse(&resolution).ok_or_else(|| {
+        AppError::bad(format!("resolution '{resolution}' không có (standard | high)"))
+    })?;
+
     if let Some(preset) = engine.as_deref().and_then(panel::Preset::parse) {
         if s.cpu() {
             return Err(AppError::bad("helper đang chạy bằng CPU: tô màu bằng model sinh ảnh cần GPU"));
@@ -2234,9 +2449,7 @@ async fn colorize_handler(
             .map(|bytes| image::load_from_memory(&bytes).map_err(AppError::bad))
             .transpose()?
             .map(|image| image.to_rgb8());
-        let prompt = prompt.unwrap_or_else(|| {
-            if reference.is_some() { panel::PROMPT_WITH_REFERENCE } else { panel::PROMPT }.to_owned()
-        });
+        let prompt = prompt.unwrap_or_else(|| panel::prompt(reference.is_some(), hint.as_deref()));
         let side = size.unwrap_or(panel::SIDE).clamp(512, 2048);
         let seed = seed.unwrap_or(panel::SEED);
         let threshold = s.settings().text_threshold;
@@ -2262,14 +2475,15 @@ async fn colorize_handler(
                 // Model chỉ được thấy đen trắng, như lúc nó được huấn luyện.
                 let page = DynamicImage::ImageLuma8(tile.to_luma8()).to_rgb8();
                 let painter = models.painter.as_ref().context("model tô màu chưa nạp")?;
-                let generated = painter.paint(&prompt, &page, reference.as_ref(), side, seed)?;
+                let generated = painter.paint(&prompt, &page, reference.as_ref(), side, seed, resolution)?;
                 let colored = colored_tile(models, &tile, &generated, &merge, threshold)?;
                 imageops::overlay(&mut out, &colored, 0, y0 as i64);
             }
             tracing::info!(
-                "tô màu bằng {}: {w}×{h}, {} mảnh, cạnh dài {side}, seed {seed}, {:.1}s",
+                "tô màu bằng {}: {w}×{h}, {} mảnh, cạnh dài {side}, {}, seed {seed}, {:.1}s",
                 preset.name(),
                 tiles.len(),
+                resolution.name(),
                 started.elapsed().as_secs_f32()
             );
             Ok(ColorizeResponse {
@@ -2290,9 +2504,7 @@ async fn colorize_handler(
         let reference = reference_bytes
             .map(|bytes| image::load_from_memory(&bytes).map_err(AppError::bad))
             .transpose()?;
-        let prompt = prompt.unwrap_or_else(|| {
-            if reference.is_some() { recolor::PROMPT_WITH_REFERENCE } else { recolor::PROMPT }.to_owned()
-        });
+        let prompt = prompt.unwrap_or_else(|| recolor::prompt(reference.is_some(), hint.as_deref()));
         let side = size.unwrap_or(1024).clamp(512, 1536);
         let threshold = s.settings().text_threshold;
         return on_gpu(&s, move |models, state| {
@@ -2371,6 +2583,11 @@ async fn update_check() -> Result<Json<serde_json::Value>, AppError> {
 
 /// POST /update — tải bản mới nhất, thay file exe rồi tự khởi động lại.
 async fn update_apply() -> Result<Json<serde_json::Value>, AppError> {
+    // Được quản lý: app đã ghi hash của file exe và sẽ từ chối chạy một file khác,
+    // nên chỉ app được thay nó.
+    if update::managed() {
+        return Err(AppError::managed());
+    }
     let version = tokio::task::spawn_blocking(update::run_self_update)
         .await
         .map_err(AppError::internal)?
@@ -2412,12 +2629,24 @@ impl AppError {
     fn internal(e: impl ToString) -> Self {
         AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
     }
+
+    /// 409 cho `POST /update` khi helper do ứng dụng MCAI quản lý.
+    fn managed() -> Self {
+        AppError(StatusCode::CONFLICT, MANAGED_ERROR.to_string())
+    }
 }
+
+/// Mã lỗi (trường `error`) của 409 khi được quản lý; lời giải thích ở trường `message`.
+const MANAGED_ERROR: &str = "managed";
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         if self.0.is_server_error() {
             tracing::error!("{} -> {}", self.0, self.1);
+        }
+        if self.0 == StatusCode::CONFLICT && self.1 == MANAGED_ERROR {
+            let body = serde_json::json!({ "error": MANAGED_ERROR, "message": update::MANAGED_UPDATE_MESSAGE });
+            return (self.0, Json(body)).into_response();
         }
         (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response()
     }
@@ -2519,6 +2748,65 @@ mod tests {
     }
 
     #[test]
+    fn a_color_hint_is_one_clean_line() {
+        assert_eq!(color_hint("  girl blue hair,\npurple cloth. "), Some("girl blue hair, purple cloth".to_owned()));
+        assert_eq!(color_hint("a\0b"), Some("a b".to_owned()));
+        assert_eq!(color_hint(" . "), None);
+        assert_eq!(color_hint(&"x".repeat(1000)).map(|hint| hint.chars().count()), Some(HINT_MAX_CHARS));
+    }
+
+    #[test]
+    fn a_store_folder_is_a_full_path_or_nothing() {
+        assert_eq!(store_folder(""), Ok(None));
+        assert_eq!(store_folder("  \t"), Ok(None), "chỉ khoảng trắng: mặc định");
+        assert_eq!(store_folder("\"\""), Ok(None));
+        let full = if cfg!(windows) { "D:\\mctrans models" } else { "/srv/mctrans models" };
+        assert_eq!(store_folder(full), Ok(Some(PathBuf::from(full))));
+        // "Copy as path" của Explorer kèm dấu nháy; ô nhập hay dính khoảng trắng.
+        assert_eq!(store_folder(&format!("  \"{full}\" ")), Ok(Some(PathBuf::from(full))));
+        // Đường dẫn tương đối tính từ thư mục helper đang đứng: không nhận.
+        assert!(store_folder("models").is_err());
+        assert!(store_folder("..\\models").is_err());
+        #[cfg(windows)]
+        assert!(store_folder("\\models").is_err(), "thiếu tên ổ");
+    }
+
+    #[test]
+    fn a_folder_that_can_be_written_is_created_and_left_empty() {
+        let root = std::env::temp_dir().join(format!("mctrans-store-{}", nanoid::nanoid!(8)));
+        let folder = root.join("a").join("b");
+        assert_eq!(writable(&folder), Ok(()));
+        assert!(folder.is_dir());
+        assert_eq!(std::fs::read_dir(&folder).expect("đọc được").count(), 0, "file thử đã xoá");
+        // Một FILE đứng ở chỗ thư mục: không tạo được.
+        let file = root.join("file");
+        std::fs::write(&file, b"").expect("ghi được");
+        assert!(writable(&file.join("store")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_helpers_own_page_may_move_the_store() {
+        // Chương trình trên máy (curl, script): không có Origin.
+        assert!(own_page(None, Some("127.0.0.1:7842")));
+        assert!(own_page(None, None));
+        // Trang cài đặt của helper, ở mọi cách gọi địa chỉ loopback.
+        assert!(own_page(Some("http://127.0.0.1:7842"), Some("127.0.0.1:7842")));
+        assert!(own_page(Some("http://localhost:7843"), Some("localhost:7843")));
+        assert!(own_page(Some("http://[::1]:7842"), Some("[::1]:7842")));
+        // MC-Trans, extension, một trang bất kỳ: origin khác.
+        assert!(!own_page(Some("https://mcai.onl"), Some("127.0.0.1:7842")));
+        assert!(!own_page(Some("http://localhost:3000"), Some("127.0.0.1:7842")));
+        assert!(!own_page(Some("chrome-extension://abcdef"), Some("127.0.0.1:7842")));
+        assert!(!own_page(Some("null"), Some("127.0.0.1:7842")));
+        assert!(!own_page(Some("http://127.0.0.1:7842"), None));
+        // DNS rebinding: tên miền lạ trỏ về 127.0.0.1 — Origin khớp Host nhưng
+        // không phải loopback.
+        assert!(!own_page(Some("http://evil.example:7842"), Some("evil.example:7842")));
+        assert!(!own_page(Some("http://127.0.0.1.evil.example:7842"), Some("127.0.0.1.evil.example:7842")));
+    }
+
+    #[test]
     fn settings_survive_a_restart_and_a_bad_file_falls_back_to_the_defaults() {
         let path = std::env::temp_dir().join(format!("mctrans-next-{}.json", nanoid::nanoid!(8)));
         assert_eq!(Settings::load(&path).inpainter, "lama", "chưa có file: mặc định");
@@ -2535,14 +2823,18 @@ mod tests {
             instructions: "Giữ nguyên tên riêng.".into(),
             vision: true,
             reasoning: "off".into(),
+            colorize_resolution: "high".into(),
+            store: "D:\\mctrans-models".into(),
         };
         chosen.save(&path).expect("ghi được");
+        assert_eq!(Settings::load(&path).store, "D:\\mctrans-models");
         let loaded = Settings::load(&path);
         assert_eq!(
             (loaded.translator.as_str(), loaded.target.as_str(), loaded.vision, loaded.reasoning.as_str()),
             ("koharu/hy-mt3-7b", "zh-TW", true, "off")
         );
         assert_eq!(loaded.instructions, "Giữ nguyên tên riêng.");
+        assert_eq!(loaded.colorize_resolution, "high");
         assert_eq!(
             (loaded.ocr.as_str(), loaded.inpainter.as_str(), loaded.prompt.as_str(), loaded.flat, loaded.grow),
             ("baberu", "flux3-klein", "xoá hết chữ", false, 5)
@@ -2553,6 +2845,7 @@ mod tests {
         let loaded = Settings::load(&path);
         assert_eq!((loaded.ocr.as_str(), loaded.inpainter.as_str(), loaded.grow), ("hayai", "lama", 7));
         assert_eq!(loaded.text_threshold, TEXT_THRESHOLD, "file cũ chưa có ngưỡng: mặc định");
+        assert_eq!(loaded.colorize_resolution, "standard", "file cũ chưa có độ phân giải tô màu");
 
         // Ngưỡng ngoài khoảng (sửa tay) về mặc định.
         std::fs::write(&path, r#"{"textThreshold":0}"#).expect("ghi được");

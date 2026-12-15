@@ -1,0 +1,38 @@
+# Bản chép của crates/koharu-runtime ở commit koharu mà helper ghim, thêm một thứ
+# koharu không có (tìm "MC-Trans" trong src/): kho đặt được ở thư mục khác thư mục
+# cạnh file exe — `set_store` trước lần dùng đầu tiên, `store` / `default_store` để
+# hỏi lại. Hai file bị sửa: src/lib.rs và src/store/mod.rs.
+# Đổi commit koharu thì chép lại và áp lại chỗ đó. Phiên bản các gói phụ thuộc lấy
+# từ [workspace.dependencies] của koharu ở cùng commit.
+[package]
+name = "koharu-runtime"
+version = "0.122.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = "1.0.104"
+backon = { version = "1.6.0", default-features = false, features = ["std", "tokio-sleep"] }
+dirs = "7.0.0"
+flate2 = { version = "1.1.11", features = ["zlib-rs"] }
+fs-err = { version = "3.3.2", features = ["tokio"] }
+futures = "0.3.34"
+globset = "0.4.21"
+hf-hub = "1.0.0"
+keepawake = "0.6.1"
+koharu-diffusion-sys = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
+koharu-llama-sys = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
+koharu-torch-sys = { git = "https://github.com/koharu-rs/koharu", rev = "54e39658fe78c05c4dd4c1b1b1cc301764be692c" }
+libloading = "0.9.0"
+parking_lot = "0.13.0"
+reqwest = { version = "0.13.5", features = ["stream", "json", "form", "blocking", "multipart", "cookies"] }
+serde = { version = "1.0.229", features = ["derive"] }
+specta = { version = "=2.0.0-rc.28", features = ["derive", "serde_json", "url", "uuid"] }
+strum = { version = "0.28.0", features = ["derive"] }
+tar = "0.4.46"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+tracing = { version = "0.1.44", features = ["log-always"] }
+zip = { version = "9.5.0", features = ["deflate"] }

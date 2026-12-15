@@ -30,6 +30,14 @@ còn trống nhiều chỗ, chạy `run.bat`. Trang cài đặt và chạy thử
   mục `colorize` cạnh file exe (khoảng 160 MB; nếu máy còn dữ liệu của helper 0.1.x thì
   chép từ đó sang).
 - Các lựa chọn mặc định nằm trong `config.json` cạnh file exe.
+- **Đổi thư mục model**: ô "Thư mục model" trên trang cài đặt → "Lưu thư mục" → "Khởi
+  động lại". Đó là thư mục thay cho `store` (thư viện native và mọi model; thư mục
+  `colorize` vẫn ở cạnh file exe), lưu trong `config.json` (`store`; rỗng là mặc định).
+  Helper không chuyển file nào: muốn khỏi tải lại thì chép các thư mục con của kho cũ
+  (`cuda`, `torch`, `llama`, `diffusion`, `koharu-torch`, `huggingface`) sang thư mục mới
+  trước khi khởi động lại. Thư mục đã đặt mà không ghi được (ổ đã tháo) thì lần chạy
+  đó dùng lại `store` cạnh file exe và trang cài đặt báo lý do. Chỉ trang cài đặt của
+  helper đổi được thư mục này (`POST /store`); MC-Trans và extension thì không.
 - Từ 0.2.1 mỗi lượt tải lớn in tiến trình ra cửa sổ helper vài giây một dòng
   (`đang tải …: 312 / 1031 MB (30%)`); bản 0.2.0 đứng im ở dòng "chuẩn bị GPU" cho tới
   khi tải xong.
@@ -98,6 +106,17 @@ lần chạy sau phải tải lại từ đầu.
 
 Đặt `MCTRANS_HELPER_BIND=127.0.0.1:7843` để chạy một bản thứ hai cạnh bản đang dùng.
 
+### Chạy trong ứng dụng MCAI (từ 0.2.3)
+
+Ứng dụng MCAI cho Windows tự tải, chạy và cập nhật helper; nó đặt
+`MCTRANS_HELPER_MANAGED=1` khi chạy. Với biến đó, nút "Khởi động lại" của trang cài đặt
+(`POST /restart`) làm helper thoát với mã **75** thay vì tự mở lại trong một cửa sổ
+console mới — app thấy mã đó thì chạy lại nó; nút "Cập nhật" (`POST /update`) trả **409**
+`{ "error": "managed", "message": "Bản helper này do ứng dụng MCAI cập nhật." }` và không
+thay file exe (app ghi hash của file exe và không chạy một file khác); `/update-check` vẫn
+trả lời như cũ; lỗi lúc khởi động không dừng lại chờ Enter. Không có biến đó thì helper
+chạy y như trước.
+
 ## Phát hành
 
 `package.bat` build rồi tạo `dist\mctrans-ocr-helper-windows-cuda.zip` (file exe,
@@ -149,23 +168,43 @@ cố định (`src/engines.rs`), yêu cầu không gửi được đường dẫ
 | `engine` | Bậc | Model | Tải về | Cần khoảng |
 | --- | --- | --- | --- | --- |
 | `panelpainter-aio` | mạnh | Qwen-Image-Edit Rapid AIO v17 + LoRA PanelPainter v3 | 37,1 GB | 30 GB VRAM, 48 GB RAM |
+| `panelpainter-aio-q6` | mạnh | Rapid AIO v20 Q6_K (GGUF) + LoRA PanelPainter v3 | 25,6 GB | 20 GB VRAM, 32 GB RAM |
+| `panelpainter-aio-q4` | mạnh | Rapid AIO v20 Q4_K (GGUF) + LoRA PanelPainter v3 | 22,0 GB | 18 GB VRAM, 32 GB RAM |
 | `panelpainter` | vừa | Qwen-Image-Edit 2511 Q3_K_M + LoRA PanelPainter v3 + LoRA Lightning 4 bước | 19,4 GB | 20 GB VRAM, 24 GB RAM |
 | `qwen-image` | nhẹ | Qwen-Image 2.1 Turbo (cùng model với xoá chữ) | 11,1 GB | 7,5 GB VRAM, 12 GB RAM |
+| `panelpainter-aio-q2` | nhẹ | Rapid AIO v20 Q2_K (GGUF) + LoRA PanelPainter v3 — chưa đo | 16,1 GB | 12 GB VRAM, 24 GB RAM |
 | `manga-v2` | cơ bản | manga-colorization-v2, mặc định, như trên | 0,2 GB | mọi máy |
 
 (`qwen-image-uncensored` cũng nhận, không nằm trong danh sách.) Ba bộ trên tải file từ
 Hugging Face ở lần dùng đầu, vào `store` như mọi model khác; mỗi file ghim theo commit
 (`src/panel.rs`). `GET /models` trả thêm `colorize`: `{ engines: [{ id, label, tier,
-generative, bytes, missingBytes, minVram, minRam, fits }], recommended, vram, ram }` —
+generative, bytes, missingBytes, minVram, minRam, fits, resolutions }], recommended, vram, ram }` —
 `recommended` là bộ mạnh nhất mà máy đạt cả hai ngưỡng, chế độ CPU thì luôn là `manga-v2`.
 Chỉ `panelpainter` có số đo (bảng dưới; lúc vẽ nó giữ khoảng 16–17,5 GB VRAM và 18 GB RAM
 riêng, chưa kể file model ánh xạ vào bộ nhớ); các ngưỡng còn lại là ước lượng từ cỡ file. `GET /health` trả `download: { name, completed, total }` khi đang tải, để giao diện
 báo tiến trình trong lúc một yêu cầu `/colorize` còn chờ.
 
-Các trường khác của model sinh ảnh: `reference` (ảnh màu làm mẫu), `prompt`, `seed`, và
-`merge`: `text` (mặc định — giữ ảnh model vẽ, lấy lại chữ từ trang gốc vì model vẽ lại chữ
-sai dấu), `detail`, `none`. Hai bộ PanelPainter chạy theo đúng workflow ComfyUI của LoRA đó
-(4 bước Euler, cfg 1, shift 3, cạnh dài 1536, seed 1000). Không chạy ở chế độ CPU.
+Các trường khác của model sinh ảnh: `reference` (ảnh màu làm mẫu), `prompt`, `hint` (gợi ý màu,
+vd. `girl blue hair, purple cloth`, ghép vào lời nhắc của model — PanelPainter thành "Color this
+panelpainter on image1 with …"; có `prompt` thì bỏ qua; `/models` báo `colorize.hint: true`), `seed`, và
+`merge`: `none` (mặc định — trả nguyên ảnh model vẽ; app đè bản dịch lên bằng ô có nền),
+`text` (lấy lại vùng chữ từ trang gốc vì model vẽ lại chữ sai dấu), `detail`. Bản 0.2.2 trở về trước mặc định `text`. Hai bộ PanelPainter chạy theo đúng workflow ComfyUI của LoRA đó
+(4 bước Euler, lịch nhiễu "simple" của ComfyUI — 1, 0,9, 0,75, 0,5, 0 — thay cho "discrete" của sd.cpp vốn chỉ
+khử nhiễu ba bước, cfg 1, shift 3, seed 1000), nhưng vẽ ở cỡ sd.cpp thu trang về làm ảnh tham chiếu
+(khoảng 1 MP, mỗi cạnh bội số của 32 — trang 900×1277 vẽ ở 864×1216; cạnh dài tối đa 1536)
+chứ không ở cạnh dài 1536: hai cỡ khác nhau thì model vẽ lại cả trang co đi vài phần trăm (chữ
+lệch tới 23 px, dán chữ gốc lại ra chữ đôi) và màu nhạt hơn. Không chạy ở chế độ CPU.
+
+`resolution=high` (các bộ PanelPainter; engine báo `resolutions: ["standard", "high"]`; không gửi =
+`colorizeResolution` của cấu hình, chọn ở trang cài đặt, mặc định `standard`) vẽ ở
+cạnh dài 1536 như ComfyUI (trang 900×1277 → 1088×1536) mà vẫn không lệch: sd.cpp không cho đổi
+cỡ nó thu ảnh tham chiếu về, nên helper lấy chính chương trình DGL sd.cpp sinh cho model đang
+nạp (một lượt vẽ 64×64, một bước, lần đầu dùng: 2–4 giây), đổi cỡ thu trang thành đúng cỡ ảnh
+ra, rồi chạy nó trên cùng context (`sd_dgl_run`, không nạp lại model). Đo với
+`panelpainter-aio-q4`: 26–28 giây thay vì 20–22, lệch 0 px; ảnh có thêm chi tiết như bản ComfyUI.
+`MCTRANS_DUMP_DGL=<file>` ghi chương trình của lượt `generate` gần nhất ra file;
+`MCTRANS_PAINT_ATTN=flash|sage|int8|off` chọn kiểu attention (không đặt = `auto`, tức flash trên
+CUDA; `sage` cần thêm khoảng 320 MB VRAM và chậm hơn hẳn khi card đã đầy).
 
 Đo trên RTX 4090 (24 GB) đang bị các ứng dụng khác giữ 3–4 GB VRAM, máy 64 GB RAM, trang
 900×1277:
@@ -173,6 +212,8 @@ sai dấu), `detail`, `none`. Hai bộ PanelPainter chạy theo đúng workflow 
 | `engine` | Một trang | Có ảnh mẫu | Ghi chú |
 | --- | --- | --- | --- |
 | `panelpainter` | 18–20 giây | 27 giây | ổn định, không tràn VRAM |
+| `panelpainter-aio-q6` | 18–47 giây | — | khoảng 18,5 GB VRAM: sát mép khi ứng dụng khác giữ hơn 3 GB, khi đó mỗi bước chậm 3 lần |
+| `panelpainter-aio-q4` | 20–22 giây (cao: 26–28) | 25 giây | |
 | `panelpainter-aio` | 74–92 giây | — | 28 GB trọng số không vừa 24 GB VRAM: phải đẩy qua lại với RAM. ComfyUI chạy cùng file trong 17 giây nhờ cách nạp theo từng lớp mà sd.cpp chưa có |
 | 2511 Q4_K_M (đã bỏ) | 24–47 giây | 63–128 giây | tràn sang bộ nhớ dùng chung từ lần chạy thứ hai |
 | `manga-v2` | 0,2–1,9 giây | — | |
@@ -180,7 +221,8 @@ sai dấu), `detail`, `none`. Hai bộ PanelPainter chạy theo đúng workflow 
 Ảnh mẫu phải là MỘT nhân vật hay bảng màu, không phải cả trang truyện (model vẽ luôn các
 khung của trang mẫu vào trang đang tô). `vendor/koharu-diffusion` là bản sao crate của
 koharu ở đúng commit đang ghim, thêm các tuỳ chọn sd.cpp mà nó chưa mở ra (`model_path`,
-`model_args`, `params_backend`, `max_vram`, `lora_apply_mode`); các dòng thêm có ghi
+`model_args`, `params_backend`, `max_vram`, `lora_apply_mode`, `attn_type`) và cách chạy một
+chương trình DGL trên context đã nạp (`Context::run_script`, `last_program`); các dòng thêm có ghi
 "MC-Trans".
 
 Box của chữ nằm trong bong bóng (`/ocr-page`, `/detect`) còn có `room` và `balloon`, cùng

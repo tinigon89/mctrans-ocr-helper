@@ -3133,7 +3133,6 @@ dependencies = [
 [[package]]
 name = "koharu-runtime"
 version = "0.122.0"
-source = "git+https://github.com/koharu-rs/koharu?rev=54e39658fe78c05c4dd4c1b1b1cc301764be692c#54e39658fe78c05c4dd4c1b1b1cc301764be692c"
 dependencies = [
  "anyhow",
  "backon",
@@ -3446,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "mctrans-ocr-helper"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "axum",

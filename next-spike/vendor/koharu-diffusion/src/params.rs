@@ -28,6 +28,7 @@ pub struct ContextParams {
     pub(crate) params_backend: Option<String>,
     pub(crate) max_vram: Option<String>,
     pub(crate) lora_apply_mode: Option<String>,
+    pub(crate) attn_type: Option<String>,
     pub(crate) llm: Option<PathBuf>,
     pub(crate) llm_vision: Option<PathBuf>,
     pub(crate) vae: Option<PathBuf>,
@@ -47,6 +48,7 @@ impl ContextParams {
             params_backend: None,
             max_vram: None,
             lora_apply_mode: None,
+            attn_type: None,
             llm: None,
             llm_vision: None,
             vae: None,
@@ -66,6 +68,7 @@ impl ContextParams {
             params_backend: None,
             max_vram: None,
             lora_apply_mode: None,
+            attn_type: None,
             llm: None,
             llm_vision: None,
             vae: None,
@@ -92,6 +95,13 @@ impl ContextParams {
     /// đang trống lúc nạp. Có trần thì sd.cpp mới dọn model không dùng khỏi card.
     pub fn max_vram(mut self, value: impl Into<String>) -> Self {
         self.max_vram = Some(value.into());
+        self
+    }
+
+    /// MC-Trans: attention của model vẽ: `auto` | `flash` | `off` | `sage` | `int8`.
+    /// `sage` / `int8` cần nhân CUDA biên dịch sẵn cho card; thiếu thì nạp model thất bại.
+    pub fn attn_type(mut self, value: impl Into<String>) -> Self {
+        self.attn_type = Some(value.into());
         self
     }
 

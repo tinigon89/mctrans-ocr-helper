@@ -94,6 +94,13 @@
   <button id="run" disabled>Chạy</button>
   <button id="setDefault" type="button" title="MC-Trans không gửi tên model, nên dùng các lựa chọn mặc định này">Đặt các lựa chọn làm mặc định</button>
 </div>
+<div class="bar">
+  <label style="flex:1" title="Nơi helper tải thư viện GPU và mọi model về. Để trống là thư mục store cạnh file exe. Đổi thư mục không chuyển file nào: chép các thư mục con của kho cũ sang trước, nếu không helper sẽ tải lại.">
+    Thư mục model
+    <input type="text" id="store" style="flex:1" spellcheck="false"></label>
+  <button id="saveStore" type="button" title="Lưu vào config.json; helper dùng thư mục mới từ lần khởi động lại">Lưu thư mục</button>
+  <span class="meta" id="storeMeta" style="flex-basis:100%;margin:0;min-height:0"></span>
+</div>
 <div class="bar" id="promptRow" hidden>
   <label style="flex:1">Lời nhắc cho model sinh ảnh
     <textarea id="prompt" rows="2" style="width:100%;font:inherit"></textarea></label>
@@ -119,6 +126,15 @@
   <label style="flex-basis:100%">Chỉ dẫn thêm cho model dịch
     <textarea id="instructions" rows="2" style="width:100%;font:inherit"
       placeholder="Ví dụ: giữ nguyên tên riêng; xưng hô anh – em."></textarea></label>
+</div>
+<div class="bar">
+  <label title="Cỡ model PanelPainter vẽ khi tô màu. Chuẩn: khoảng 1 MP, nhanh hơn. Cao: cạnh dài 1536 như ComfyUI, nét hơn nhưng chậm hơn và cần thêm VRAM. MC-Trans chọn Chuẩn hay Cao thì lựa chọn đó thắng; để “Theo helper” thì dùng giá trị này.">Độ phân giải tô màu
+    <select id="colorizeResolution">
+      <option value="standard">Chuẩn (~1 MP)</option>
+      <option value="high">Cao (1536)</option>
+    </select>
+  </label>
+  <span class="meta" style="margin:0">Lưu bằng “Đặt các lựa chọn làm mặc định”.</span>
 </div>
 <p class="sub" id="note" hidden>Model sinh ảnh tải vài GB ở lần dùng đầu và mất vài giây cho mỗi vùng chữ; nó vẽ lại cả vùng theo lời nhắc, nên nét vẽ quanh chữ có thể đổi nhẹ.</p>
 
@@ -175,8 +191,45 @@ async function health() {
     } else if (!h.loaded.includes(h.translator)) {
       $('health').textContent += ` · model dịch mặc định: ${h.translator}`
     }
+    storeLine(h.store)
   } catch (e) {
     $('health').textContent = 'Không hỏi được /health: ' + e
+  }
+}
+
+// Dòng dưới ô "Thư mục model": thư mục đang dùng, và thư mục đã lưu khi nó còn
+// chờ một lần khởi động lại. `store` là phần cùng tên của /health hoặc câu trả
+// lời của POST /store.
+function storeLine(store) {
+  if (!store) return
+  $('store').placeholder = store.default
+  const meta = $('storeMeta')
+  meta.className = store.error ? 'meta err' : 'meta'
+  if (store.error) {
+    meta.textContent = `Thư mục đã lưu không dùng được (${store.error}). Đang dùng: ${store.path}`
+  } else if (store.pending) {
+    meta.textContent = `Đang dùng: ${store.path} · Đã lưu: ${store.saved || store.default} — bấm “Khởi động lại” để dùng. ` +
+      'File đã tải ở thư mục cũ không tự chuyển sang.'
+  } else {
+    meta.textContent = `Đang dùng: ${store.path}`
+  }
+}
+
+$('saveStore').onclick = async () => {
+  const meta = $('storeMeta')
+  try {
+    const res = await fetch('/store', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: $('store').value }),
+    })
+    const body = await res.json()
+    if (!res.ok) throw new Error(body.error || 'HTTP ' + res.status)
+    $('store').value = body.saved
+    storeLine(body)
+  } catch (e) {
+    meta.className = 'meta err'
+    meta.textContent = 'Không lưu được: ' + (e.message || e)
   }
 }
 
@@ -209,6 +262,7 @@ $('setDefault').onclick = async () => {
       instructions: $('instructions').value,
       vision: $('vision').checked,
       reasoning: $('reasoning').value,
+      colorizeResolution: $('colorizeResolution').value,
     }),
   }).then(async (res) => {
     if (!res.ok) alert((await res.json()).error || res.status)
@@ -400,6 +454,8 @@ async function start() {
     $('instructions').value = config.instructions
     $('vision').checked = config.vision
     $('reasoning').value = config.reasoning
+    $('colorizeResolution').value = config.colorizeResolution || 'standard'
+    $('store').value = config.store
     promptRow()
   } catch (e) {
     $('health').textContent = 'Không hỏi được server: ' + e
@@ -447,6 +503,13 @@ $('update').onclick = async () => {
   try {
     const res = await fetch('/update', { method: 'POST' })
     const body = await res.json().catch(() => ({}))
+    // Helper do ứng dụng MCAI quản lý: app cập nhật nó, trang này không thay file exe.
+    if (res.status === 409 && body.error === 'managed') {
+      $('updateMsg').textContent = body.message || 'Bản helper này do ứng dụng MCAI cập nhật.'
+      $('update').hidden = true
+      $('restart').disabled = false
+      return
+    }
     if (!res.ok) throw new Error(body.error || 'HTTP ' + res.status)
     $('update').hidden = true
     waitBack(`Đã cài v${body.version}, đang khởi động lại…`)

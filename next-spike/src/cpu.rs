@@ -61,13 +61,9 @@ const ARCHIVE: &str = "x86_64-pc-windows-msvc-cpu";
 /// Kho của koharu: `store` cạnh file exe ở bản release trên Windows, còn lại là thư
 /// mục cache của người dùng (như `store::root()` của koharu-runtime).
 fn store() -> PathBuf {
-    match koharu_runtime::root() {
-        Some(folder) => folder.join("store"),
-        None => dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("koharu")
-            .join("store"),
-    }
+    // Bản chép koharu-runtime trong vendor/ đưa đường dẫn kho ra, kể cả khi người
+    // dùng đã đặt nó ở thư mục khác (xem `place_store` trong main.rs).
+    koharu_runtime::store().to_owned()
 }
 
 /// Tải `url` (một file `.tar.gz` của koharu) và giải các file `.dll` vào `target`,
