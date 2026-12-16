@@ -172,7 +172,7 @@ cố định (`src/engines.rs`), yêu cầu không gửi được đường dẫ
 | `panelpainter-aio` | mạnh | Qwen-Image-Edit Rapid AIO v17 + LoRA PanelPainter v3 | 37,1 GB | 30 GB VRAM, 48 GB RAM |
 | `panelpainter-aio-q6` | mạnh | Rapid AIO v20 Q6_K (GGUF) + LoRA PanelPainter v3 | 25,6 GB | 20 GB VRAM, 32 GB RAM |
 | `panelpainter-aio-q4` | mạnh | Rapid AIO v20 Q4_K (GGUF) + LoRA PanelPainter v3 | 22,0 GB | 18 GB VRAM, 32 GB RAM |
-| `panelpainter` | vừa | Qwen-Image-Edit 2511 Q3_K_M + LoRA PanelPainter v3 + LoRA Lightning 4 bước | 19,4 GB | 20 GB VRAM, 24 GB RAM |
+| `panelpainter` | vừa | Rapid AIO v20 Q3_K (GGUF) + LoRA PanelPainter v3 (đến 0.2.3: 2511 Q3_K_M + LoRA Lightning) | 18,7 GB | 15 GB VRAM, 24 GB RAM |
 | `qwen-image` | nhẹ | Qwen-Image 2.1 Turbo (cùng model với xoá chữ) | 11,1 GB | 7,5 GB VRAM, 12 GB RAM |
 | `panelpainter-aio-q2` | nhẹ | Rapid AIO v20 Q2_K (GGUF) + LoRA PanelPainter v3 — chưa đo | 16,1 GB | 12 GB VRAM, 24 GB RAM |
 | `manga-v2` | cơ bản | manga-colorization-v2, mặc định, như trên | 0,2 GB | mọi máy |
@@ -182,8 +182,8 @@ Hugging Face ở lần dùng đầu, vào `store` như mọi model khác; mỗi 
 (`src/panel.rs`). `GET /models` trả thêm `colorize`: `{ engines: [{ id, label, tier,
 generative, bytes, missingBytes, minVram, minRam, fits, resolutions }], recommended, vram, ram }` —
 `recommended` là bộ mạnh nhất mà máy đạt cả hai ngưỡng, chế độ CPU thì luôn là `manga-v2`.
-Chỉ `panelpainter` có số đo (bảng dưới; lúc vẽ nó giữ khoảng 16–17,5 GB VRAM và 18 GB RAM
-riêng, chưa kể file model ánh xạ vào bộ nhớ); các ngưỡng còn lại là ước lượng từ cỡ file. `GET /health` trả `download: { name, completed, total }` khi đang tải, để giao diện
+Số đo ở bảng dưới (bộ 2511 Q3_K_M cũ giữ khoảng 16–17,5 GB VRAM và 18 GB RAM riêng khi vẽ,
+chưa kể file model ánh xạ vào bộ nhớ); bộ nào chưa đo thì ngưỡng là ước lượng từ cỡ file. `GET /health` trả `download: { name, completed, total }` khi đang tải, để giao diện
 báo tiến trình trong lúc một yêu cầu `/colorize` còn chờ.
 
 Các trường khác của model sinh ảnh: `reference` (ảnh màu làm mẫu), `prompt`, `hint` (gợi ý màu,
@@ -213,7 +213,8 @@ CUDA; `sage` cần thêm khoảng 320 MB VRAM và chậm hơn hẳn khi card đ�
 
 | `engine` | Một trang | Có ảnh mẫu | Ghi chú |
 | --- | --- | --- | --- |
-| `panelpainter` | 18–20 giây | 27 giây | ổn định, không tràn VRAM |
+| `panelpainter` (Rapid AIO v20 Q3_K) | 11–13 giây (cao: 22) | 26 giây | khoảng 16,8 GB VRAM; 29 giây khi vừa chuyển từ bộ khác sang |
+| `panelpainter` đến 0.2.3 (2511 Q3_K_M + Lightning) | 18–20 giây | 27 giây | ổn định, không tràn VRAM |
 | `panelpainter-aio-q6` | 18–47 giây | — | khoảng 18,5 GB VRAM: sát mép khi ứng dụng khác giữ hơn 3 GB, khi đó mỗi bước chậm 3 lần |
 | `panelpainter-aio-q4` | 20–22 giây (cao: 26–28) | 25 giây | |
 | `panelpainter-aio` | 74–92 giây | — | 28 GB trọng số không vừa 24 GB VRAM: phải đẩy qua lại với RAM. ComfyUI chạy cùng file trong 17 giây nhờ cách nạp theo từng lớp mà sd.cpp chưa có |

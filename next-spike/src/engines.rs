@@ -8,12 +8,12 @@
 //! | `panelpainter-aio-q6` | Rapid AIO v20 Q6_K + PanelPainter          | VRAM 20 GiB     |
 //! | `panelpainter-aio-q4` | Rapid AIO v20 Q4_K + PanelPainter          | VRAM 18 GiB     |
 //! | `panelpainter-aio-q2` | Rapid AIO v20 Q2_K + PanelPainter          | VRAM 12 GiB     |
-//! | `panelpainter`     | 2511 Q3 + PanelPainter + Lightning            | VRAM 20 GiB     |
+//! | `panelpainter`     | Rapid AIO v20 Q3_K + PanelPainter             | VRAM 15 GiB     |
 //! | `qwen-image`       | Qwen-Image 2.1 Turbo Q4 (model xoá chữ sinh ảnh) | VRAM 7,5 GiB |
 //! | `manga-v2`         | manga-colorization-v2 qua DirectML            | GPU DX12 bất kỳ |
 //!
 //! Chỉ MỘT mốc là đo thật: RTX 4090 (24 GB, ứng dụng khác giữ 4,4 GB) chạy
-//! `panelpainter` 18–20 giây một trang, còn `panelpainter-aio` 74–92 giây vì model
+//! bộ 2511 Q3_K_M + Lightning (`panelpainter` đến 0.2.3) 18–20 giây một trang, còn `panelpainter-aio` 74–92 giây vì model
 //! 19,5 GB không nằm trọn trên card; `panelpainter-aio-q6` 41–47 giây (lần đầu 76 giây,
 //! gồm nạp model), dùng khoảng 19 GB VRAM. Các ngưỡng còn lại suy từ cỡ file: chưa có máy
 //! 8, 12, 16 hay 32 GB nào chạy thử. Vì vậy `fits` chỉ là GỢI Ý — người dùng vẫn
@@ -131,7 +131,8 @@ impl Engine {
             Self::PanelAioQ4 => 18 * GIB,
             // 7,4 GB model vẽ + 2,4 GB LoRA + khoảng 2,5 GB tính toán (ước lượng, chưa đo).
             Self::PanelAioQ2 => 12 * GIB,
-            Self::Panel => 20 * GIB,
+            // 10 GB model vẽ + 2,4 GB LoRA + khoảng 2,5 GB tính toán (ước lượng, chưa đo).
+            Self::Panel => 15 * GIB,
             Self::QwenImage => 15 * GIB / 2,
             Self::MangaV2 => 0,
         }
@@ -230,7 +231,7 @@ mod tests {
         assert_eq!(recommended(&machine(32, 64)), Engine::PanelAio);
         // Máy đo thật: RTX 4090, 64 GB RAM.
         assert_eq!(recommended(&machine(24, 64)), Engine::PanelAioQ6);
-        assert_eq!(recommended(&machine(16, 32)), Engine::QwenImage);
+        assert_eq!(recommended(&machine(16, 32)), Engine::Panel);
         assert_eq!(recommended(&machine(8, 16)), Engine::QwenImage);
         assert_eq!(recommended(&machine(6, 16)), Engine::MangaV2);
     }

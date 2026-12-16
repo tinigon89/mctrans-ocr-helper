@@ -16,11 +16,10 @@
 //!
 //! Hai bộ file (`Preset`), tải từ Hugging Face ở lần dùng đầu như mọi model khác:
 //!
-//! - `Q3` — 2511 nén 3-bit (GGUF, 9,9 GB) + PanelPainter + LoRA Lightning 4 bước.
-//!   Model gốc cần 20–40 bước; Lightning là thứ cho phép vẽ trong 4 bước. Đo trên
-//!   RTX 4090 đang bị ứng dụng khác giữ 4,4 GB: 18–20 giây một trang 900×1277, ổn
-//!   định. Bản 4-bit (12,8 GB) cùng hai LoRA thì không vừa: tràn sang bộ nhớ dùng
-//!   chung từ lần chạy thứ hai, 24–128 giây.
+//! - `Q3` — Rapid AIO v20 nén 3-bit (GGUF, 10 GB, đã gộp sẵn Lightning) + PanelPainter.
+//!   Đến 0.2.3 bộ này là 2511 gốc Q3_K_M (9,9 GB) + PanelPainter + LoRA Lightning 4 bước
+//!   (model gốc cần 20–40 bước; Lightning cho phép vẽ trong 4): 18–20 giây một trang
+//!   900×1277 trên RTX 4090 đang bị ứng dụng khác giữ 4,4 GB. Bản AIO chưa đo.
 //! - `Aio` — checkpoint "Rapid AIO" v17 (fp8, 19,5 GB phần model vẽ, đã gộp sẵn
 //!   Lightning) + PanelPainter: bộ mà workflow gốc dùng. sd.cpp không đọc được bộ mã
 //!   hoá chữ nằm trong checkpoint đó, nên bộ mã hoá chữ và VAE vẫn là file riêng.
@@ -130,22 +129,6 @@ const PANEL_PAINTER: Part = Part {
     name: "loras/v3/PanelPainter_v3_Qwen2511.safetensors",
     bytes: 2_359_631_960,
 };
-const LIGHTNING: Part = Part {
-    repository: Repository::model(
-        "lightx2v/Qwen-Image-Edit-2511-Lightning",
-        "107d238d68b8387e32843d0b4a2e24ceb0d3ad86",
-    ),
-    name: "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
-    bytes: 849_608_296,
-};
-const EDIT_Q3: Part = Part {
-    repository: Repository::model(
-        "unsloth/Qwen-Image-Edit-2511-GGUF",
-        "52838251db242ddd8e8d0118de36c71006d7c397",
-    ),
-    name: "qwen-image-edit-2511-Q3_K_M.gguf",
-    bytes: 9_920_805_472,
-};
 const RAPID_AIO: Part = Part {
     repository: Repository::model(
         "Phr00t/Qwen-Image-Edit-Rapid-AIO",
@@ -181,6 +164,17 @@ const RAPID_AIO_V20_Q2: Part = Part {
     bytes: 7_439_605_216,
 };
 
+/// Rapid AIO v20 ở Q3_K: 10 GB. Thay cho 2511 Q3_K_M gốc + LoRA Lightning (đến 0.2.3):
+/// cùng cỡ, Lightning đã gộp sẵn nên bớt một LoRA, và cùng checkpoint với các bộ AIO khác.
+const RAPID_AIO_V20_Q3: Part = Part {
+    repository: Repository::model(
+        "Novice25/Qwen-Image-Edit-Rapid-AIO-GGUF",
+        "4b9da2a6a8274398839821c8bad52ce70e974085",
+    ),
+    name: "v20/Qwen-Rapid-NSFW-v20_Q3_K.gguf",
+    bytes: 10_049_945_056,
+};
+
 const RAPID_AIO_V20_Q4: Part = Part {
     repository: Repository::model(
         "Novice25/Qwen-Image-Edit-Rapid-AIO-GGUF",
@@ -201,7 +195,8 @@ pub enum Preset {
     AioQ4,
     /// Rapid AIO v20 Q2_K (GGUF) + PanelPainter.
     AioQ2,
-    /// 2511 Q3_K_M + PanelPainter + Lightning 4 bước.
+    /// Rapid AIO v20 Q3_K (GGUF) + PanelPainter. Giữ tên engine `panelpainter` của bộ
+    /// 2511 Q3_K_M + Lightning trước đây, để lựa chọn đã lưu ở MC-Trans vẫn dùng được.
     Q3,
 }
 
@@ -229,7 +224,7 @@ impl Preset {
             Self::AioQ6 => "PanelPainter v3 + Qwen-Image-Edit Rapid AIO v20 (Q6_K)",
             Self::AioQ4 => "PanelPainter v3 + Qwen-Image-Edit Rapid AIO v20 (Q4_K)",
             Self::AioQ2 => "PanelPainter v3 + Qwen-Image-Edit Rapid AIO v20 (Q2_K)",
-            Self::Q3 => "PanelPainter v3 + Qwen-Image-Edit 2511 (Q3)",
+            Self::Q3 => "PanelPainter v3 + Qwen-Image-Edit Rapid AIO v20 (Q3_K)",
         }
     }
 
@@ -239,7 +234,7 @@ impl Preset {
             Self::AioQ6 => RAPID_AIO_V20_Q6,
             Self::AioQ4 => RAPID_AIO_V20_Q4,
             Self::AioQ2 => RAPID_AIO_V20_Q2,
-            Self::Q3 => EDIT_Q3,
+            Self::Q3 => RAPID_AIO_V20_Q3,
         }
     }
 
@@ -255,8 +250,7 @@ impl Preset {
     /// LoRA và độ mạnh. Rapid AIO đã gộp sẵn Lightning.
     fn loras(self) -> &'static [(Part, f32)] {
         match self {
-            Self::Aio | Self::AioQ6 | Self::AioQ4 | Self::AioQ2 => &[(PANEL_PAINTER, 1.0)],
-            Self::Q3 => &[(PANEL_PAINTER, 1.0), (LIGHTNING, 1.0)],
+            Self::Aio | Self::AioQ6 | Self::AioQ4 | Self::AioQ2 | Self::Q3 => &[(PANEL_PAINTER, 1.0)],
         }
     }
 
@@ -731,8 +725,9 @@ mod tests {
             assert_eq!(Preset::parse(preset.name()), Some(preset));
         }
         assert_eq!(Preset::parse("manga-v2"), None);
-        // Q3: 9,92 + 2,36 + 0,85 (LoRA) + 4,68 + 1,35 (bộ mã hoá chữ) + 0,25 (VAE).
-        assert_eq!(Preset::Q3.bytes(), 19_421_087_398);
+        // Q3: Rapid AIO v20 Q3_K 10,05 + 2,36 (PanelPainter) + 4,68 + 1,35 + 0,25. Một LoRA.
+        assert_eq!(Preset::Q3.bytes(), 25_645_059_006 - 16_994_385_376 + 10_049_945_056);
+        assert_eq!(Preset::Q3.loras().len(), 1);
         // Rapid AIO mang sẵn Lightning: chỉ một LoRA.
         assert_eq!(Preset::Aio.bytes(), 37_082_504_149);
         assert_eq!(Preset::Aio.loras().len(), 1);
