@@ -6,7 +6,7 @@
 # file zip khi tự cập nhật (xem src/update.rs): đừng đổi.
 [package]
 name = "mctrans-ocr-helper"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 publish = false
 
