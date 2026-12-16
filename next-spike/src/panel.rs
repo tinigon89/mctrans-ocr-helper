@@ -312,6 +312,11 @@ impl Painter {
         self.preset
     }
 
+    /// Dừng lần vẽ đang chạy (hoặc sắp chạy) của bộ này, từ luồng khác — `POST /colorize/cancel`.
+    pub fn canceller(&self) -> koharu_diffusion::Canceller {
+        self.context.canceller()
+    }
+
     /// Nạp bộ `preset`; lần đầu gồm cả tải file về.
     pub async fn load(preset: Preset, device: &koharu_runtime::Device) -> Result<Self> {
         let files = preset

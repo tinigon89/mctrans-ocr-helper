@@ -20,7 +20,10 @@
 //!   POST /inpaint-region  (file, boxes[, inpainter, prompt, grow])        -> { cleanedImage }
 //!   POST /colorize        (file[, size, denoise])                         -> { colorizedImage }
 //!       `engine` chọn bộ model: manga-v2 (mặc định) | qwen-image | panelpainter | panelpainter-aio
-//!       (`engines.rs`); ba bộ sau là model sinh ảnh, nhận thêm reference, prompt, seed, merge
+//!       (`engines.rs`); ba bộ sau là model sinh ảnh, nhận thêm reference, prompt, seed, merge;
+//!       `job` đặt tên cho lượt để huỷ nó
+//!   POST /colorize/cancel [?job=…]                                        -> { cancelled }
+//!       dừng lượt tô đang chờ / đang chạy (`jobs.rs`); lượt bị dừng trả 409 "cancelled"
 //!   POST /translate       (texts[, target, history, …])                   -> { translations }
 //!   GET  /update-check, POST /update, POST /restart — xem `update.rs`
 //!
@@ -39,6 +42,7 @@ mod cleanup;
 mod colorize;
 mod cpu;
 mod engines;
+mod jobs;
 mod panel;
 mod progress;
 mod recolor;
@@ -56,7 +60,7 @@ use std::{
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Multipart, State},
+    extract::{DefaultBodyLimit, Multipart, Query, State},
     http::{HeaderMap, HeaderValue, Request, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -594,6 +598,9 @@ struct AppState {
     runtime: tokio::runtime::Handle,
     /// Lần gọi /colorize gần nhất — để bỏ hai phiên tô màu khi không dùng nữa.
     colorize_last: Arc<Mutex<Instant>>,
+    /// Các lượt /colorize đang chờ khoá model hoặc đang chạy — để `POST /colorize/cancel`
+    /// dừng được chúng mà không cần khoá đó (`jobs.rs`).
+    colorize_jobs: jobs::Jobs,
 }
 
 impl AppState {
@@ -621,7 +628,13 @@ where
     })
     .await
     .map_err(AppError::internal)?
-    .map_err(|error| AppError::internal(format!("{error:#}")))
+    .map_err(|error| {
+        if error.downcast_ref::<jobs::Cancelled>().is_some() {
+            AppError::cancelled()
+        } else {
+            AppError::internal(format!("{error:#}"))
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -738,6 +751,7 @@ async fn run() -> anyhow::Result<()> {
         settings: Arc::new(Mutex::new(settings)),
         runtime: tokio::runtime::Handle::current(),
         colorize_last: Arc::new(Mutex::new(Instant::now())),
+        colorize_jobs: jobs::Jobs::default(),
     };
     let idle = state.clone();
 
@@ -753,6 +767,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/inpaint", post(inpaint_handler))
         .route("/inpaint-region", post(inpaint_region_handler))
         .route("/colorize", post(colorize_handler))
+        .route("/colorize/cancel", post(colorize_cancel_handler))
         .route("/translate", post(translate_handler))
         .route("/update-check", get(update_check))
         .route("/update", post(update_apply))
@@ -1850,6 +1865,9 @@ fn colorize_engines(machine: &engines::Machine) -> serde_json::Value {
         // `/colorize` nhận `hint` (gợi ý màu, ghép vào lời nhắc của model). Bản trước
         // không có khoá này và bỏ qua trường đó.
         "hint": true,
+        // `POST /colorize/cancel` (từ 0.2.5): dừng lượt tô theo tên `job`. Bản trước không
+        // có khoá này — app chỉ thôi chờ, GPU chạy nốt.
+        "cancel": true,
         "vram": machine.vram,
         "ram": machine.ram,
     })
@@ -2467,6 +2485,8 @@ async fn colorize_handler(
     let mut merge = "none".to_owned();
     let mut seed: Option<i64> = None;
     let mut hint: Option<String> = None;
+    // Tên lượt do người gọi đặt, để `POST /colorize/cancel?job=…` dừng đúng lượt này.
+    let mut job_name: Option<String> = None;
     // Không gửi = cài đặt của helper (trang cài đặt); gửi thì request thắng.
     let mut resolution = s.settings().colorize_resolution;
     while let Some(field) = form.next_field().await.map_err(AppError::bad)? {
@@ -2485,6 +2505,7 @@ async fn colorize_handler(
             }
             Some("merge") => merge = field.text().await.map_err(AppError::bad)?.trim().to_owned(),
             Some("hint") => hint = color_hint(&field.text().await.map_err(AppError::bad)?),
+            Some("job") => job_name = Some(field.text().await.map_err(AppError::bad)?),
             Some("resolution") => {
                 resolution = field.text().await.map_err(AppError::bad)?.trim().to_owned()
             }
@@ -2500,6 +2521,8 @@ async fn colorize_handler(
     let resolution = panel::Resolution::parse(&resolution).ok_or_else(|| {
         AppError::bad(format!("resolution '{resolution}' không có (standard | high)"))
     })?;
+    // Ghi vào sổ trước khi chờ khoá model: lượt đang xếp hàng cũng huỷ được.
+    let job = s.colorize_jobs.start(job_name);
 
     if let Some(preset) = engine.as_deref().and_then(panel::Preset::parse) {
         if s.cpu() {
@@ -2514,6 +2537,7 @@ async fn colorize_handler(
         let seed = seed.unwrap_or(panel::SEED);
         let threshold = s.settings().text_threshold;
         return on_gpu(&s, move |models, state| {
+            job.check()?;
             let started = Instant::now();
             if models.painter.as_ref().map(panel::Painter::preset) != Some(preset) {
                 // Trả VRAM của bộ đang nạp và của các model lớn khác trước.
@@ -2530,15 +2554,22 @@ async fn colorize_handler(
             let (w, h) = (img.width(), img.height());
             let mut out = RgbImage::new(w, h);
             let tiles = smart_tiles(&img);
+            // Lệnh huỷ tới lúc đang vẽ dừng sd.cpp ngay (bỏ dở các bước còn lại).
+            let canceller = models.painter.as_ref().context("model tô màu chưa nạp")?.canceller();
+            let _running = job.running(Arc::new(move || canceller.cancel()))?;
             for &(y0, y1) in &tiles {
+                job.check()?;
                 let tile = img.crop_imm(0, y0, w, y1 - y0);
                 // Model chỉ được thấy đen trắng, như lúc nó được huấn luyện.
                 let page = DynamicImage::ImageLuma8(tile.to_luma8()).to_rgb8();
                 let painter = models.painter.as_ref().context("model tô màu chưa nạp")?;
-                let generated = painter.paint(&prompt, &page, reference.as_ref(), side, seed, resolution)?;
+                let generated = painter
+                    .paint(&prompt, &page, reference.as_ref(), side, seed, resolution)
+                    .map_err(|error| job.or_cancelled(error))?;
                 let colored = colored_tile(models, &tile, &generated, &merge, threshold)?;
                 imageops::overlay(&mut out, &colored, 0, y0 as i64);
             }
+            job.check()?;
             tracing::info!(
                 "tô màu bằng {}: {w}×{h}, {} mảnh, cạnh dài {side}, {}, seed {seed}, {:.1}s",
                 preset.name(),
@@ -2568,11 +2599,15 @@ async fn colorize_handler(
         let side = size.unwrap_or(1024).clamp(512, 1536);
         let threshold = s.settings().text_threshold;
         return on_gpu(&s, move |models, state| {
+            // Model của koharu-ml không có lệnh dừng giữa chừng: huỷ có hiệu lực trước khi
+            // chạy và giữa các mảnh.
+            job.check()?;
             let started = Instant::now();
             let (w, h) = (img.width(), img.height());
             let mut out = RgbImage::new(w, h);
             let tiles = smart_tiles(&img);
             for &(y0, y1) in &tiles {
+                job.check()?;
                 let tile = img.crop_imm(0, y0, w, y1 - y0);
                 // Lưới không lớn hơn chính mảnh ảnh.
                 let area = (f64::from(w) * f64::from(y1 - y0)).sqrt();
@@ -2586,6 +2621,7 @@ async fn colorize_handler(
                 let colored = colored_tile(models, &tile, &generated, &merge, threshold)?;
                 imageops::overlay(&mut out, &colored, 0, y0 as i64);
             }
+            job.check()?;
             tracing::info!(
                 "tô màu bằng {}: {w}×{h}, {} mảnh, lưới {side}, {:.1}s",
                 kind.label(),
@@ -2603,6 +2639,7 @@ async fn colorize_handler(
     let short = size.unwrap_or(768).clamp(384, 1536);
 
     on_gpu(&s, move |models, state| {
+        job.check()?;
         ensure_colorizer(models)?;
         if denoise {
             ensure_denoiser(models)?;
@@ -2614,6 +2651,7 @@ async fn colorize_handler(
         let (w, h) = (img.width(), img.height());
         let mut out = RgbImage::new(w, h);
         for (y0, y1) in smart_tiles(&img) {
+            job.check()?;
             let tile = img.crop_imm(0, y0, w, y1 - y0);
             let colored = colorize::colorize_tile(colorizer, denoiser.as_deref_mut(), &tile, short)?;
             imageops::overlay(&mut out, &colored, 0, y0 as i64);
@@ -2626,6 +2664,33 @@ async fn colorize_handler(
     })
     .await
     .map(Json)
+}
+
+/// `POST /colorize/cancel[?job=…]` → `{ cancelled }`: dừng lượt /colorize mang tên `job`
+/// (trường `job` của nó), hoặc mọi lượt khi không có `job`. Lượt đang chờ khoá model không
+/// chạy nữa; lượt đang vẽ bằng PanelPainter dừng sd.cpp ngay, các model khác dừng ở mảnh
+/// ảnh kế tiếp. Lượt bị dừng trả 409 `{ "error": "cancelled" }`. `cancelled` là số lượt
+/// vừa bị đánh dấu (0: không còn lượt nào như thế — đã xong, hoặc tên sai).
+async fn colorize_cancel_handler(
+    State(s): State<AppState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let name = query.get("job").map(String::as_str);
+    let cancelled = s.colorize_jobs.cancel(name);
+    if cancelled > 0 {
+        tracing::info!("huỷ {cancelled} lượt tô màu{}", name.map(|n| format!(" ({n})")).unwrap_or_default());
+        // sd.cpp quên lệnh dừng khi một lần vẽ bắt đầu: gọi lại vài lần cho lượt còn chạy.
+        let jobs = s.colorize_jobs.clone();
+        tokio::spawn(async move {
+            for _ in 0..10 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if !jobs.poke() {
+                    break;
+                }
+            }
+        });
+    }
+    Json(serde_json::json!({ "cancelled": cancelled }))
 }
 
 // ---------------------------------------------------------------------------
@@ -2688,6 +2753,11 @@ impl AppError {
 
     fn internal(e: impl ToString) -> Self {
         AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    }
+
+    /// 409 `{ "error": "cancelled" }`: lượt /colorize đã bị `POST /colorize/cancel` dừng.
+    fn cancelled() -> Self {
+        AppError(StatusCode::CONFLICT, jobs::Cancelled.to_string())
     }
 
     /// 409 cho `POST /update` khi helper do ứng dụng MCAI quản lý.

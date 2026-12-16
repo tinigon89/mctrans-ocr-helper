@@ -164,6 +164,15 @@ bóng và khung không đổi.
 FFDNet trước. Model bị bỏ khỏi VRAM sau 90 giây không dùng. `GET /update-check`,
 `POST /update`, `POST /restart` là của trang cài đặt.
 
+**Huỷ lượt tô (từ 0.2.5).** `/colorize` nhận thêm `job` — một tên do người gọi đặt (MC-Trans
+gửi một UUID mỗi lượt). `POST /colorize/cancel?job=<tên>` → `{ cancelled }` dừng lượt đó;
+không có `job` thì dừng mọi lượt tô đang chờ hoặc đang chạy. Lượt đang chờ khoá GPU không
+chạy nữa; lượt đang vẽ bằng PanelPainter dừng sd.cpp giữa chừng (`Canceller` của
+koharu-diffusion, gọi lại vài lần trong 5 giây vì sd.cpp quên lệnh dừng khi một lần vẽ bắt
+đầu); Qwen-Image và manga-v2 dừng ở mảnh ảnh kế tiếp. Lượt bị dừng trả **409**
+`{ "error": "cancelled" }`. `/models` báo `colorize.cancel: true`; bản trước không có khoá
+này và app khi đó chỉ thôi chờ. Sổ các lượt ở `src/jobs.rs`.
+
 **Tô màu bằng model sinh ảnh.** `/colorize` nhận thêm `engine`; mỗi giá trị là một bộ model
 cố định (`src/engines.rs`), yêu cầu không gửi được đường dẫn file nào:
 
