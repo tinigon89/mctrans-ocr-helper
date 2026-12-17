@@ -285,6 +285,11 @@ impl Translator {
         self.model.spec().and_then(|spec| spec.input_limit())
     }
 
+    /// Model đã nạp, cho chat tự do (`chat.rs`).
+    pub fn model(&self) -> &DynModel<Completion> {
+        &self.model
+    }
+
     /// Dịch `texts` sang `target`, sau những trang trước trong `history`.
     pub async fn translate(&self, page: &Page<'_>, history: &[Exchange]) -> Result<Taken> {
         Turn::new(page).take(history, &self.model).await

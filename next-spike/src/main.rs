@@ -64,7 +64,10 @@ use axum::{
     extract::{DefaultBodyLimit, Multipart, Query, State},
     http::{HeaderMap, HeaderValue, Request, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{
+        Html, IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{get, post},
 };
 use base64::Engine as _;
@@ -770,6 +773,8 @@ async fn run() -> anyhow::Result<()> {
         .route("/colorize", post(colorize_handler))
         .route("/colorize/cancel", post(colorize_cancel_handler))
         .route("/translate", post(translate_handler))
+        .route("/v1/chat/completions", post(chat_handler))
+        .route("/v1/models", get(chat_models_handler))
         .route("/update-check", get(update_check))
         .route("/update", post(update_apply))
         .route("/restart", post(restart_handler))
@@ -1704,6 +1709,13 @@ async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
         // Đang có request chạy trên GPU.
         Err(_) => vec!["(đang bận)".to_owned()],
     };
+    // Cửa sổ của model đang nạp khi nó nhận chat (model đa dụng); bên web dùng
+    // số này để cắt việc cho vừa.
+    let chat_context = s.models.try_lock().ok().and_then(|models| {
+        let model = models.translator.as_ref()?;
+        let choice = translate::find(&model.reference)?;
+        (!choice.translation).then(|| model.context()).flatten()
+    });
     Json(serde_json::json!({
         "ok": true,
         "name": "mctrans-ocr-helper",
@@ -1717,6 +1729,10 @@ async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
         // Có /translate: MC-Trans dựa vào đây để mở lựa chọn "dịch bằng helper".
         // Chế độ CPU không có model dịch.
         "translate": !s.cpu(),
+        // Có /v1/chat/completions (helper ≥ 0.2.6): MC-Trans chạy mọi việc AI của
+        // nó qua đây khi người dùng bật "dùng model của helper".
+        "chat": !s.cpu(),
+        "chatContext": chat_context,
         "colorize": true,
         "translator": settings.translator,
         "target": settings.target,
@@ -2148,6 +2164,172 @@ fn sight(image: &DynamicImage) -> anyhow::Result<String> {
 /// trước của cùng lượt dịch (gửi từ đầu lượt, helper tự chọn đoạn vừa cửa sổ),
 /// `translator`, `vision`, `reasoning`, và `file` = ảnh trang khi dùng vision.
 /// Thiếu gì thì lấy ở cấu hình.
+/// Một mẩu từ lượt chat đang chạy trên GPU gửi về handler.
+enum ChatPiece {
+    Text(String),
+    End(Result<chat::Finished, chat::ChatError>),
+}
+
+fn chat_error(error: chat::ChatError) -> Response {
+    let (status, body) = error.openai_error();
+    if status.is_server_error() {
+        tracing::error!("chat: {body}");
+    }
+    (status, Json(body)).into_response()
+}
+
+/// `GET /v1/models` theo dạng OpenAI: chỉ model đa dụng — model chuyên dịch
+/// không trả lời được lời nhắc tự do.
+async fn chat_models_handler(State(s): State<AppState>) -> Json<serde_json::Value> {
+    let data: Vec<serde_json::Value> = if s.cpu() {
+        Vec::new()
+    } else {
+        translate::CHOICES
+            .iter()
+            .filter(|choice| !choice.translation)
+            .map(|choice| {
+                serde_json::json!({
+                    "id": chat::chat_reference(choice.id),
+                    "object": "model",
+                    "owned_by": "mcai-helper",
+                })
+            })
+            .collect()
+    };
+    Json(serde_json::json!({ "object": "list", "data": data }))
+}
+
+/// `POST /v1/chat/completions`: MC-Trans gọi như gọi một máy chủ OpenAI, để mọi
+/// việc AI của nó (dịch truyện chữ, trích nhân vật, viết…) chạy trên model tại
+/// máy. Chạy trong hàng đợi GPU như mọi việc khác; model chưa nạp thì nạp (lần
+/// đầu gồm cả tải về), thay cho model dịch đang nạp.
+async fn chat_handler(State(s): State<AppState>, body: axum::body::Bytes) -> Response {
+    use chat::ChatError;
+    use futures::StreamExt as _;
+    if s.cpu() {
+        return chat_error(ChatError::Bad(
+            "the helper is running on the CPU: no language model (needs a GPU)".into(),
+        ));
+    }
+    let request: chat::ChatRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => return chat_error(ChatError::Bad(format!("invalid JSON body: {error}"))),
+    };
+    let choice = match chat::general_model(&request.model) {
+        Ok(choice) => choice,
+        Err(error) => return chat_error(error),
+    };
+    let built = match chat::completion_request(&request) {
+        Ok(built) => built,
+        Err(error) => return chat_error(error),
+    };
+    let reference = chat::chat_reference(choice.id);
+    let name = reference.clone();
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |it| it.as_secs());
+    let id = format!(
+        "chatcmpl-{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |it| it.as_nanos())
+    );
+
+    // Không chặn: `on_text` chạy bên trong `block_on`, nơi `blocking_send` sẽ
+    // panic. Mẩu chữ nhỏ, hàng không giới hạn là đủ. Bên nhận bị drop (kết nối
+    // đóng) thì `send` lỗi và lượt chat dừng ở mẩu kế tiếp.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ChatPiece>();
+    let state = s.clone();
+    tokio::spawn(async move {
+        let end = tx.clone();
+        let result = on_gpu(&state, move |models, state| {
+            if tx.is_closed() {
+                return Ok(Err(ChatError::Gone));
+            }
+            // Model đã nạp (kể cả kèm bộ đọc ảnh, cho comic) thì dùng luôn, khỏi nạp lại.
+            let loaded = models.translator.as_ref().is_some_and(|it| it.reference == reference);
+            if !loaded && let Err(error) = translator(models, state, &reference, false) {
+                return Ok(Err(ChatError::Failed(error)));
+            }
+            let model = models.translator.as_ref().expect("vừa nạp").model();
+            let started = Instant::now();
+            let answer = state.runtime.block_on(chat::answer(model, built, |piece| {
+                tx.send(ChatPiece::Text(piece.to_owned())).is_ok()
+            }));
+            if let Ok(finished) = &answer {
+                tracing::info!(
+                    "chat bằng {reference} trong {:.2}s ({:?} token vào, {:?} token ra, {})",
+                    started.elapsed().as_secs_f32(),
+                    finished.prompt_tokens,
+                    finished.completion_tokens,
+                    finished.finish_reason,
+                );
+            }
+            Ok(answer)
+        })
+        .await;
+        let result = result.unwrap_or_else(|AppError(_, message)| {
+            Err(ChatError::Failed(anyhow::anyhow!(message)))
+        });
+        let _ = end.send(ChatPiece::End(result));
+    });
+
+    if !request.stream {
+        loop {
+            match rx.recv().await {
+                Some(ChatPiece::Text(_)) => {}
+                Some(ChatPiece::End(Ok(finished))) => {
+                    return Json(chat::completion_body(&id, created, &name, &finished)).into_response();
+                }
+                Some(ChatPiece::End(Err(error))) => return chat_error(error),
+                None => return chat_error(ChatError::Failed(anyhow::anyhow!("the chat task ended"))),
+            }
+        }
+    }
+
+    // Lỗi trước chữ đầu tiên (nạp model hỏng, quá cửa sổ…) vẫn trả được mã HTTP.
+    let first = match rx.recv().await {
+        Some(ChatPiece::End(Err(error))) => return chat_error(error),
+        None => return chat_error(ChatError::Failed(anyhow::anyhow!("the chat task ended"))),
+        Some(piece) => piece,
+    };
+    let mut head = chat::chunk_body(&id, created, &name, None, None);
+    head["choices"][0]["delta"] = serde_json::json!({ "role": "assistant" });
+    let event = |value: serde_json::Value| Event::default().data(value.to_string());
+    let opening = futures::stream::iter([event(head)]);
+    let rest = futures::stream::unfold((Some(first), Some(rx)), move |(pending, rx)| {
+        let id = id.clone();
+        let name = name.clone();
+        async move {
+            let mut rx = rx?;
+            let piece = match pending {
+                Some(piece) => Some(piece),
+                None => rx.recv().await,
+            };
+            let events = match piece {
+                Some(ChatPiece::Text(text)) => {
+                    let chunk = chat::chunk_body(&id, created, &name, Some(&text), None);
+                    return Some((vec![event(chunk)], (None, Some(rx))));
+                }
+                Some(ChatPiece::End(Ok(finished))) => vec![
+                    event(chat::chunk_body(&id, created, &name, None, Some(finished.finish_reason))),
+                    Event::default().data("[DONE]"),
+                ],
+                // Đã gửi chữ rồi: không đổi được mã HTTP, gửi lỗi dạng OpenAI rồi đóng.
+                Some(ChatPiece::End(Err(error))) => vec![event(error.openai_error().1)],
+                None => vec![event(
+                    ChatError::Failed(anyhow::anyhow!("the chat task ended")).openai_error().1,
+                )],
+            };
+            Some((events, (None, None)))
+        }
+    })
+    .flat_map(futures::stream::iter);
+    Sse::new(opening.chain(rest).map(Ok::<_, std::convert::Infallible>))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
 async fn translate_handler(
     State(s): State<AppState>,
     form: Multipart,
