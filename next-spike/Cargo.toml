@@ -47,6 +47,8 @@ sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "directml", "load-dynamic"] }
 # Tải một lần các file của phần tô màu (blocking, rustls).
 ureq = { version = "2", features = ["tls"] }
+# Đối chiếu sha256 của model tách nền tải về (cutout.rs). Cùng bản đã có trong Cargo.lock.
+sha2 = "0.10"
 # Tự cập nhật từ GitHub Releases: tải file zip, thay file exe đang chạy.
 self_update = { version = "0.41", default-features = false, features = ["rustls", "archive-zip", "compression-zip-deflate"] }
 

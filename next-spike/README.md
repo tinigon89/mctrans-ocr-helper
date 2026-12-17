@@ -278,6 +278,21 @@ dời về đúng chỗ và chỉnh lại tông trước khi dán dưới mặt 
 khoảng 6,2 GB, Qwen-Image khoảng 9 GB, Ideogram khoảng 10 GB. Chỉ một model xoá chữ
 được giữ trong VRAM; đổi model thì model cũ bị bỏ.
 
+## Tách nền (từ 0.2.7)
+
+`POST /cutout` (`file`) → `{ mask, width, height, engine }`: mask nhân vật của ảnh — PNG xám
+dạng data URL, cùng cỡ ảnh gửi lên, 255 = nhân vật. MC-Trans dùng cho mẫu màu nhân vật
+(thư viện mẫu của trình đọc comic): ghép lên nền trắng và cắt sát quanh nhân vật là việc
+của app. Model: **ToonOut** (BiRefNet tinh chỉnh trên tranh anime — Muratori & Seytre,
+MIT), bản ONNX fp16 của `sprited/birefnet-toonout-onnx`, ghim theo commit, 492 MB, tải ở
+lần gọi đầu vào thư mục tô màu và đối chiếu sha256 (`src/cutout.rs`). Chạy bằng ONNX
+Runtime + DirectML như manga-v2, cùng hàng đợi GPU; phiên được bỏ cùng phiên tô màu sau
+90 giây không dùng. Model sinh ảnh tô màu đang nạp mà tách nền lỗi thì helper bỏ nó rồi
+thử lại một lần. `GET /models` trả thêm `cutout: { engine, label, bytes, missingBytes }`
+(`missingBytes` chỉ tính file model; hai DLL của ONNX Runtime tải thêm nếu manga-v2 chưa
+từng dùng), `GET /health` trả `cutout: true`. Bản cũ không có hai khoá này — MC-Trans khi
+đó chạy model nhẹ hơn ngay trong trình duyệt.
+
 ## Dịch
 
 `POST /translate` dịch chữ của **một trang** bằng model ngôn ngữ chạy tại máy

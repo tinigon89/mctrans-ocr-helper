@@ -42,6 +42,7 @@ mod chat;
 mod cleanup;
 mod colorize;
 mod cpu;
+mod cutout;
 mod engines;
 mod jobs;
 mod panel;
@@ -326,6 +327,9 @@ struct Models {
     /// Tô màu (ONNX Runtime + DirectML), nạp ở lần gọi /colorize đầu tiên.
     colorizer: Option<ort::session::Session>,
     denoiser: Option<ort::session::Session>,
+    /// Tách nhân vật khỏi nền (ToonOut, `cutout.rs`), nạp ở lần gọi /cutout đầu tiên;
+    /// bỏ cùng lúc với hai phiên tô màu khi lâu không dùng.
+    cutout: Option<ort::session::Session>,
     /// Tô màu bằng Qwen-Image-Edit + LoRA PanelPainter (`panel.rs`). Chiếm gần hết
     /// VRAM như model xoá chữ sinh ảnh, nên không nằm cùng lúc với nó hay model dịch.
     painter: Option<panel::Painter>,
@@ -750,6 +754,7 @@ async fn run() -> anyhow::Result<()> {
             translator: None,
             colorizer: None,
             denoiser: None,
+            cutout: None,
             painter: None,
         })),
         settings: Arc::new(Mutex::new(settings)),
@@ -772,6 +777,7 @@ async fn run() -> anyhow::Result<()> {
         .route("/inpaint-region", post(inpaint_region_handler))
         .route("/colorize", post(colorize_handler))
         .route("/colorize/cancel", post(colorize_cancel_handler))
+        .route("/cutout", post(cutout_handler))
         .route("/translate", post(translate_handler))
         .route("/v1/chat/completions", post(chat_handler))
         .route("/v1/models", get(chat_models_handler))
@@ -798,11 +804,12 @@ async fn run() -> anyhow::Result<()> {
             }
             // Đang có request dùng GPU thì để lượt sau.
             if let Ok(mut models) = idle.models.try_lock()
-                && (models.colorizer.is_some() || models.denoiser.is_some())
+                && (models.colorizer.is_some() || models.denoiser.is_some() || models.cutout.is_some())
             {
                 models.colorizer = None;
                 models.denoiser = None;
-                tracing::info!("tô màu không dùng {quiet}s — đã bỏ model, trả VRAM");
+                models.cutout = None;
+                tracing::info!("tô màu / tách nền không dùng {quiet}s — đã bỏ model, trả VRAM");
             }
         }
     });
@@ -1700,6 +1707,7 @@ async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
             models.baberu.is_some().then_some("baberu"),
             models.inpainter.as_ref().map(|model| model.kind().name()),
             models.painter.as_ref().map(|model| model.preset().name()),
+            models.cutout.is_some().then_some("toonout"),
             models.translator.as_ref().map(|model| model.reference.as_str()),
         ]
         .into_iter()
@@ -1734,6 +1742,8 @@ async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
         "chat": !s.cpu(),
         "chatContext": chat_context,
         "colorize": true,
+        // Có /cutout (helper ≥ 0.2.7): tách nhân vật khỏi nền cho mẫu màu của MC-Trans.
+        "cutout": true,
         "translator": settings.translator,
         "target": settings.target,
         "loaded": loaded,
@@ -1915,7 +1925,20 @@ async fn models_handler(State(s): State<AppState>) -> Json<serde_json::Value> {
         "translator": translators,
         "defaultTranslator": translate::DEFAULT,
         "colorize": colorize,
+        "cutout": cutout_info(),
     }))
+}
+
+/// Model tách nền của `/cutout` — `/models`. `missingBytes` chỉ tính file model; hai
+/// DLL của ONNX Runtime (vài chục MB) tải thêm nếu manga-v2 chưa từng dùng.
+fn cutout_info() -> serde_json::Value {
+    let ready = find_asset(cutout::MODEL_FILE, &colorize_dir(), &exe_dir()).is_some();
+    serde_json::json!({
+        "engine": "toonout",
+        "label": "ToonOut (BiRefNet)",
+        "bytes": cutout::MODEL_BYTES,
+        "missingBytes": if ready { 0 } else { cutout::MODEL_BYTES },
+    })
 }
 
 /// POST /ocr-page — dò + đọc (+ xoá chữ) cả trang trong một lần.
@@ -2594,9 +2617,18 @@ fn ensure_colorizer(models: &mut Models) -> anyhow::Result<()> {
     if models.colorizer.is_some() {
         return Ok(());
     }
+    ensure_ort_runtime()?;
+    let onnx = ensure_asset(COLORIZER_FILE)?;
+    tracing::info!("nạp model tô màu {}", onnx.display());
+    models.colorizer = Some(colorize::load(&onnx)?);
+    Ok(())
+}
+
+/// ONNX Runtime bản DirectML cho `ort` (load-dynamic): tải hai DLL ở lần đầu và chỉ
+/// cho `ort` đúng file onnxruntime.dll này. Dùng chung cho tô màu và tách nền. Blocking.
+fn ensure_ort_runtime() -> anyhow::Result<()> {
     let ort_dll = ensure_asset(ORT_DLL_FILE)?;
     let directml = ensure_asset(DIRECTML_DLL_FILE)?; // onnxruntime tự nạp
-    let onnx = ensure_asset(COLORIZER_FILE)?;
 
     // Chỉ cho `ort` (load-dynamic) file onnxruntime.dll của mình, và thêm thư mục
     // của hai DLL vào PATH để DirectML.dll tải về được tìm thấy trước bản cũ hơn
@@ -2619,10 +2651,124 @@ fn ensure_colorizer(models: &mut Models) -> anyhow::Result<()> {
             }
         }
     });
-
-    tracing::info!("nạp model tô màu {}", onnx.display());
-    models.colorizer = Some(colorize::load(&onnx)?);
     Ok(())
+}
+
+/// File model ToonOut: bản đặt sẵn cạnh exe / trong thư mục tô màu, hoặc tải về một
+/// lần — đối chiếu cỡ và sha256 trước khi đặt tên thật. Blocking.
+fn ensure_cutout_file() -> anyhow::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let home = colorize_dir();
+    if let Some(found) = find_asset(cutout::MODEL_FILE, &home, &exe_dir()) {
+        return Ok(found);
+    }
+    std::fs::create_dir_all(&home).with_context(|| format!("không tạo được {}", home.display()))?;
+    let name = cutout::MODEL_FILE;
+    let dest = home.join(name);
+    let part = home.join(format!("{name}.part"));
+    tracing::info!("tải {name} → {}", dest.display());
+    let response = ureq::get(cutout::MODEL_URL)
+        .call()
+        .with_context(|| format!("không tải được {}", cutout::MODEL_URL))?;
+    let file = std::fs::File::create(&part).with_context(|| format!("không ghi được {}", part.display()))?;
+    // Băm trong lúc ghi: khỏi đọc lại 492 MB sau khi tải.
+    struct Tee<W> {
+        file: W,
+        hash: Sha256,
+    }
+    impl<W: std::io::Write> std::io::Write for Tee<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.file.write(buf)?;
+            self.hash.update(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+    let mut out = Tee { file: std::io::BufWriter::new(file), hash: Sha256::new() };
+    let mut reader = progress::Counted::new(response.into_reader(), name, cutout::MODEL_BYTES);
+    let written = std::io::copy(&mut reader, &mut out).with_context(|| format!("tải {name} bị đứt giữa chừng"));
+    let Tee { mut file, hash } = out;
+    let flushed = std::io::Write::flush(&mut file);
+    drop(file);
+    let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let check = written.and_then(|written| {
+        flushed.context("không ghi được file model")?;
+        anyhow::ensure!(written == cutout::MODEL_BYTES, "tải {name} bị đứt giữa chừng ({written} / {} byte)", cutout::MODEL_BYTES);
+        anyhow::ensure!(digest == cutout::MODEL_SHA256, "file {name} tải về bị hỏng (sha256 không khớp)");
+        Ok(())
+    });
+    if let Err(error) = check {
+        let _ = std::fs::remove_file(&part);
+        return Err(error);
+    }
+    std::fs::rename(&part, &dest)?;
+    Ok(dest)
+}
+
+/// Nạp model tách nền ở lần dùng đầu. Blocking.
+fn ensure_cutout(models: &mut Models) -> anyhow::Result<()> {
+    if models.cutout.is_some() {
+        return Ok(());
+    }
+    ensure_ort_runtime()?;
+    let onnx = ensure_cutout_file()?;
+    tracing::info!("nạp model tách nền {}", onnx.display());
+    models.cutout = Some(colorize::load(&onnx)?);
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct CutoutResponse {
+    /// Ảnh xám PNG cùng cỡ ảnh gửi lên, 255 = nhân vật.
+    mask: String,
+    width: u32,
+    height: u32,
+    engine: &'static str,
+}
+
+/// POST /cutout (file) → `{ mask, width, height, engine }`: mask nhân vật của ảnh, cùng
+/// cỡ ảnh đó (ToonOut, `cutout.rs`). Lần đầu tải model (492 MB). Model sinh ảnh tô màu
+/// chiếm gần hết VRAM: chạy không được khi nó đang nạp thì bỏ nó rồi thử lại một lần.
+async fn cutout_handler(
+    State(s): State<AppState>,
+    mut form: Multipart,
+) -> Result<Json<CutoutResponse>, AppError> {
+    let mut img_bytes: Option<Vec<u8>> = None;
+    while let Some(field) = form.next_field().await.map_err(AppError::bad)? {
+        if field.name() == Some("file") {
+            img_bytes = Some(field.bytes().await.map_err(AppError::bad)?.to_vec());
+        }
+    }
+    let bytes = img_bytes.ok_or_else(|| AppError::bad("thiếu trường 'file'"))?;
+    let img = image::load_from_memory(&bytes).map_err(AppError::bad)?;
+
+    on_gpu(&s, move |models, state| {
+        ensure_cutout(models)?;
+        let session = models.cutout.as_mut().context("model tách nền chưa nạp")?;
+        let mask = match cutout::mask(session, &img) {
+            Ok(mask) => mask,
+            Err(error) if models.painter.is_some() => {
+                tracing::warn!("tách nền lỗi khi model tô màu đang nạp ({error:#}) — bỏ model tô màu, thử lại");
+                models.painter = None;
+                models.cutout = None;
+                ensure_cutout(models)?;
+                let session = models.cutout.as_mut().context("model tách nền chưa nạp")?;
+                cutout::mask(session, &img)?
+            }
+            Err(error) => return Err(error),
+        };
+        *state.colorize_last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        Ok(CutoutResponse {
+            width: mask.width(),
+            height: mask.height(),
+            mask: to_data_url_png(&DynamicImage::ImageLuma8(mask))?,
+            engine: "toonout",
+        })
+    })
+    .await
+    .map(Json)
 }
 
 /// Nạp bộ lọc nhiễu FFDNet. `ensure_colorizer` đã chuẩn bị ONNX Runtime.

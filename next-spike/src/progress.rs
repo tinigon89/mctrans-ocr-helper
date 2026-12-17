@@ -138,9 +138,15 @@ pub fn watch() {
     });
 }
 
-/// Luồng đọc của một lượt helper tự tải: đếm byte đi qua và in tiến trình.
+/// Mã của các lượt helper tự tải, đặt ở nửa trên để không trùng mã lượt của koharu.
+static NEXT_OWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 63);
+
+/// Luồng đọc của một lượt helper tự tải: đếm byte đi qua, in tiến trình, và báo nó
+/// cho `/health` như một lượt của koharu — trang web đọc tiến độ tải ở đó (model tách
+/// nền 492 MB, thư viện ONNX Runtime của phần tô màu). Thả luồng là xong lượt.
 pub struct Counted<R> {
     inner: R,
+    id: u64,
     name: String,
     total: u64,
     completed: u64,
@@ -152,6 +158,7 @@ impl<R: Read> Counted<R> {
     pub fn new(inner: R, name: impl Into<String>, total: u64) -> Self {
         Self {
             inner,
+            id: NEXT_OWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             name: name.into(),
             total,
             completed: 0,
@@ -170,11 +177,24 @@ impl<R: Read> Read for Counted<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let read = self.inner.read(buffer)?;
         self.completed += read as u64;
+        if read > 0 {
+            let download = Download { name: self.name.clone(), completed: self.completed, total: self.total };
+            *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.id, download));
+        }
         if read > 0 && self.printed.elapsed() >= EVERY {
             self.printed = Instant::now();
             tracing::info!("đang tải {}: {}", self.name, amount(self.completed, self.total));
         }
         Ok(read)
+    }
+}
+
+impl<R> Drop for Counted<R> {
+    fn drop(&mut self) {
+        let mut slot = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
+            *slot = None;
+        }
     }
 }
 
@@ -265,8 +285,26 @@ mod tests {
         assert!(slot.is_none());
     }
 
+    /// Hai test dưới cùng ghi vào `CURRENT` (biến toàn cục), nên chạy lần lượt.
+    static COUNTED_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn counted_shows_in_health_while_it_runs_and_leaves_when_dropped() {
+        let _serial = COUNTED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reader = Counted::new(&b"0123456789"[..], "model.onnx", 10);
+        let mut buffer = [0u8; 4];
+        reader.read_exact(&mut buffer).unwrap();
+        assert_eq!(
+            current(),
+            Some(Download { name: "model.onnx".to_owned(), completed: 4, total: 10 })
+        );
+        drop(reader);
+        assert_eq!(current(), None);
+    }
+
     #[test]
     fn counted_passes_the_bytes_through_and_counts_them() {
+        let _serial = COUNTED_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut reader = Counted::new(&b"0123456789"[..], "file", 10);
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
