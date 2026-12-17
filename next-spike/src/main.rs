@@ -38,6 +38,7 @@
 //! đọc, xoá chữ bằng LaMa; không dịch. Mọi lượt tải in tiến trình ra log
 //! (`progress.rs`).
 
+mod chat;
 mod cleanup;
 mod colorize;
 mod cpu;

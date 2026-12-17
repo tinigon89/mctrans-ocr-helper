@@ -33,7 +33,7 @@ pub const DEFAULT: &str = "koharu/index-translate-9b";
 
 /// Số token mỗi request được dùng, cả lời nhắc lẫn câu trả lời — như bước dịch
 /// của Koharu. Máy thiếu bộ nhớ thì model nhận ít hơn và tự nói ra con số thật.
-const CONTEXT: u32 = 32_768;
+pub const CONTEXT: u32 = 32_768;
 
 /// Cạnh dài nhất của ảnh trang đưa cho model đọc ảnh.
 pub const SIGHT: u32 = 1280;
